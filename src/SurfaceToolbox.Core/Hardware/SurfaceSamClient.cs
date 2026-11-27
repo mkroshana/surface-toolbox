@@ -16,7 +16,7 @@ namespace SurfaceToolbox.Core.Hardware
         private const uint CM_GET_DEVICE_INTERFACE_LIST_PRESENT = 0x00000000;
         private const uint CR_SUCCESS = 0x00000000;
 
-        public const ushort MinManualFanRpm = 2000;
+        public const ushort MinManualFanRpm = 2200;
         public const ushort MaxManualFanRpm = 6000;
 
         public static readonly Guid GUID_DEVINTERFACE_SURFACE_SERIAL_HUB = new("99bbc337-05d6-4819-b648-39589febb93e");
@@ -236,7 +236,7 @@ namespace SurfaceToolbox.Core.Hardware
 
             if (TryReadFanCalibration(out float slope, out float intercept, fanInstance))
             {
-                float targetSpl = Math.Clamp((effectiveRpm - intercept) / slope, 15.0f, 45.0f);
+                float targetSpl = Math.Clamp((effectiveRpm - intercept) / slope, 14.0f, 45.0f);
                 ceilingSet = TrySetMaxFanSpl(targetSpl, fanInstance);
             }
 

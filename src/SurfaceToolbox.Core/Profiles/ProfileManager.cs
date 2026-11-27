@@ -63,6 +63,13 @@ namespace SurfaceToolbox.Core.Profiles
 
         public CoolingProfile GetActiveProfile(PowerSource source) => _activeProfiles[source];
 
+        /// <summary>Re-reads Windows' configured power modes for both AC and battery.</summary>
+        public void RefreshActiveProfiles()
+        {
+            _activeProfiles[PowerSource.PluggedIn] = ProfileForOverlay(_powerManager.GetConfiguredOverlay(PowerSource.PluggedIn));
+            _activeProfiles[PowerSource.Battery] = ProfileForOverlay(_powerManager.GetConfiguredOverlay(PowerSource.Battery));
+        }
+
         // An unreadable mode (older Windows, source not in use) is shown as Balanced.
         private CoolingProfile ProfileForOverlay(Guid? overlay)
         {

@@ -134,7 +134,7 @@ namespace SurfaceToolbox.UI.ViewModels
             ? _fanTargetState switch
             {
                 FanTargetState.HeldAboveTarget => $"Target {_targetFanRpm} RPM (EC Thermal Floor)",
-                FanTargetState.NotApplied => $"Target {_targetFanRpm} RPM (Not Applied)",
+                FanTargetState.NotApplied => $"Target {_targetFanRpm} RPM (EC Controlled)",
                 _ => $"Target {_targetFanRpm} RPM (SAM Direct)"
             }
             : $"Auto Curve (SMF Profile {_smfFanProfile})";
@@ -283,10 +283,12 @@ namespace SurfaceToolbox.UI.ViewModels
         {
             if (_sourceInUse == source) return;
             _sourceInUse = source;
+            _profileManager.RefreshActiveProfiles();
             OnPropertyChanged(nameof(PluggedInSourceLabel));
             OnPropertyChanged(nameof(BatterySourceLabel));
             ActiveProfile = _profileManager.GetActiveProfile(source);
             SetEditingSource(source);
+            RaiseModeFlagsChanged();
         }
 
         private static string DescribeSource(PowerSource source) => source == PowerSource.PluggedIn ? "Plugged In" : "On Battery";
@@ -463,7 +465,9 @@ namespace SurfaceToolbox.UI.ViewModels
 
             if (state == FanTargetState.NotApplied)
             {
-                StatusMessage = $"Firmware is not applying the {_targetFanRpm} RPM target; the fan is at {_currentFanRpm} RPM under its own control.";
+                StatusMessage = _currentFanRpm < _targetFanRpm
+                    ? $"EC firmware is holding the fan at {_currentFanRpm} RPM (cannot force higher than the active thermal curve)."
+                    : $"Firmware is not applying the {_targetFanRpm} RPM target; the fan is at {_currentFanRpm} RPM under its own control.";
             }
             else if (state == FanTargetState.HeldAboveTarget)
             {
