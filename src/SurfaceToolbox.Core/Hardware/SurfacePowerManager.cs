@@ -12,8 +12,8 @@ namespace SurfaceToolbox.Core.Hardware
         /// <summary>How far the measured fan speed may sit from the requested RPM and still count as applied.</summary>
         public const int FanTargetToleranceRpm = 350;
 
-        // Worst case from a stopped fan: ~4.5 s firmware start delay plus a ~350 RPM/s ramp to 4800 RPM.
-        private const long FanTargetSettleMs = 20000;
+        // Worst case from a stopped or full-speed fan: ~4.5 s firmware start delay plus ramp/descent.
+        private const long FanTargetSettleMs = 35000;
 
         private Guid _activeSchemeGuid;
         private StockSettingsBackup _stockBackup = new();
@@ -315,7 +315,7 @@ namespace SurfaceToolbox.Core.Hardware
                 if (!_samClient.IsDirectSamAvailable)
                     return false;
 
-                bool rpmSet = _samClient.TrySetFanRpm(effectiveRpm);
+                bool rpmSet = _samClient.TrySetFanTargetRpm(effectiveRpm);
                 LastFanCommandFailed = !rpmSet;
                 if (!rpmSet)
                     return false; // Any earlier target and its keep-alive stay as they were.
@@ -361,7 +361,7 @@ namespace SurfaceToolbox.Core.Hardware
                 if (!_samClient.IsDirectSamAvailable)
                     return false;
 
-                bool rpmOk = _samClient.TrySetFanRpm(0);
+                bool rpmOk = _samClient.TrySetFanTargetRpm(0);
                 _samClient.TrySetFanProfile(CurrentFanProfile());
                 if (rpmOk)
                 {
@@ -380,8 +380,7 @@ namespace SurfaceToolbox.Core.Hardware
 
                 if (_keepAliveRpmActive && _activeTargetRpm > 0 && _samClient.IsDirectSamAvailable)
                 {
-                    _samClient.TrySetFanProfile(CurrentFanProfile());
-                    _samClient.TrySetFanRpm(_activeTargetRpm);
+                    _samClient.TrySetFanTargetRpm(_activeTargetRpm);
                 }
             }
         }
@@ -441,7 +440,7 @@ namespace SurfaceToolbox.Core.Hardware
                 _activeTargetRpm = 0;
                 if (_samClient.IsDirectSamAvailable)
                 {
-                    LastFanCommandFailed = !_samClient.TrySetFanRpm(0);
+                    LastFanCommandFailed = !_samClient.TrySetFanTargetRpm(0);
                     _samClient.TrySetFanProfile(2);
                 }
                 _samModified = false;
@@ -499,7 +498,7 @@ namespace SurfaceToolbox.Core.Hardware
 
                 if (shouldResetSam && _samClient.IsDirectSamAvailable)
                 {
-                    _samClient.TrySetFanRpm(0);
+                    _samClient.TrySetFanTargetRpm(0);
                     _samClient.TrySetFanProfile(CurrentFanProfile());
                 }
 

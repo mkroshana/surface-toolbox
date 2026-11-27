@@ -223,12 +223,12 @@
 
                 <StackPanel Grid.Column="0" VerticalAlignment="Center">
                     <TextBlock Text="Fan Speed" FontSize="13" FontWeight="SemiBold" Foreground="{StaticResource TextPrimary}" />
-                    <TextBlock Text="Fan only: Auto or 2000–4800 RPM" FontSize="11" Foreground="{StaticResource TextSecondary}" Margin="0,2,0,0" />
+                    <TextBlock Text="Fan only: Auto or 2000–6000 RPM" FontSize="11" Foreground="{StaticResource TextSecondary}" Margin="0,2,0,0" />
                 </StackPanel>
 
                 <Slider Grid.Column="1"
                         Minimum="0"
-                        Maximum="4800"
+                        Maximum="6000"
                         TickFrequency="200"
                         IsSnapToTickEnabled="True"
                         Value="{Binding ManualSliderRpm, Mode=TwoWay}"

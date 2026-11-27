@@ -112,7 +112,7 @@ namespace SurfaceToolbox.Core.Profiles
 
         public bool SetManualRpm(int targetRpm)
         {
-            return _powerManager.SetManualFanRpm((ushort)Math.Clamp(targetRpm, 0, 5000));
+            return _powerManager.SetManualFanRpm((ushort)Math.Clamp(targetRpm, 0, SurfaceSamClient.MaxManualFanRpm));
         }
 
         public bool SetManualFanRpm(ushort targetRpm)
@@ -122,7 +122,7 @@ namespace SurfaceToolbox.Core.Profiles
 
         public bool SetManualFanRpm(int targetRpm)
         {
-            return _powerManager.SetManualFanRpm((ushort)Math.Clamp(targetRpm, 0, 5000));
+            return _powerManager.SetManualFanRpm((ushort)Math.Clamp(targetRpm, 0, SurfaceSamClient.MaxManualFanRpm));
         }
 
         public bool ResetFanSpeedOnly()
