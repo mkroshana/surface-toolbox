@@ -8,9 +8,12 @@ namespace SurfaceToolbox.UI.Views
         {
             InitializeComponent();
 
-            // The page is loaded when its sidebar entry is selected and unloaded when another
-            // page is shown, so the battery is only polled while someone is looking at it.
-            Loaded += (_, _) => (DataContext as BatteryViewModel)?.Start();
+            // IsVisibleChanged fires both on tab switches and when the main window hides to the tray.
+            IsVisibleChanged += (_, _) =>
+            {
+                if (IsVisible) (DataContext as BatteryViewModel)?.Start();
+                else (DataContext as BatteryViewModel)?.Stop();
+            };
             Unloaded += (_, _) => (DataContext as BatteryViewModel)?.Stop();
         }
     }

@@ -8,8 +8,12 @@ namespace SurfaceToolbox.UI.Views
         {
             InitializeComponent();
 
-            // Poll the display only while this page is the one on screen.
-            Loaded += (_, _) => (DataContext as DisplayViewModel)?.Start();
+            // Poll the display only while this page is visible (pauses when hidden to tray too).
+            IsVisibleChanged += (_, _) =>
+            {
+                if (IsVisible) (DataContext as DisplayViewModel)?.Start();
+                else (DataContext as DisplayViewModel)?.Stop();
+            };
             Unloaded += (_, _) => (DataContext as DisplayViewModel)?.Stop();
         }
     }

@@ -11,11 +11,15 @@ namespace SurfaceToolbox.UI.Views
     {
         private const int DWMWA_USE_IMMERSIVE_DARK_MODE = 20;
         private const int DWMWA_USE_IMMERSIVE_DARK_MODE_BEFORE_20H1 = 19;
+        private const int WM_ENDSESSION = 0x0016;
 
         [DllImport("dwmapi.dll")]
         private static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int attrValue, int attrSize);
 
         private bool _isExplicitExit;
+
+        /// <summary>Called synchronously on WM_ENDSESSION (wParam != 0) so SAM/power settings restore before OS termination.</summary>
+        public Action? EndSessionCleanup { get; set; }
 
         public MainWindow()
         {
@@ -30,6 +34,7 @@ namespace SurfaceToolbox.UI.Views
                 var hwnd = new WindowInteropHelper(this).Handle;
                 if (hwnd != IntPtr.Zero)
                 {
+                    HwndSource.FromHwnd(hwnd)?.AddHook(WndProc);
                     int darkMode = 1;
                     if (DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, ref darkMode, sizeof(int)) != 0)
                     {
@@ -41,6 +46,16 @@ namespace SurfaceToolbox.UI.Views
             {
                 // Fallback gracefully on older OS versions
             }
+        }
+
+        private IntPtr WndProc(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam, ref bool handled)
+        {
+            if (msg == WM_ENDSESSION && wParam != IntPtr.Zero)
+            {
+                _isExplicitExit = true;
+                EndSessionCleanup?.Invoke();
+            }
+            return IntPtr.Zero;
         }
 
         public void PrepareForExplicitExit()

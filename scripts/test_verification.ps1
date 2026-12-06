@@ -29,6 +29,11 @@ Write-Host "==========================================================" -Foregro
 [System.Reflection.Assembly]::LoadFrom($coreDll) | Out-Null
 Write-Host "[OK] Successfully loaded SurfaceToolbox.Core assembly." -ForegroundColor Green
 
+if (Get-Process -Name "SurfaceToolbox" -ErrorAction SilentlyContinue) {
+    Write-Error "SurfaceToolbox.exe is currently running and its fan keep-alive can interfere with verification. Close it from the tray first."
+    exit 1
+}
+
 # 1. Test Device Detection
 Write-Host ""
 Write-Host "--- Test 1: Surface Device Detection ---" -ForegroundColor Yellow
@@ -46,6 +51,12 @@ Write-Host "[OK] Device detection passed." -ForegroundColor Green
 
 $powerManager = $null
 $monitor = $null
+$origAcMode = $null
+$origDcMode = $null
+$NP = [SurfaceToolbox.Core.Hardware.NativePower]
+$SRC = [SurfaceToolbox.Core.Hardware.PowerSource]
+$tmpAc = [Guid]::Empty; if ($NP::TryGetConfiguredPowerMode($SRC::PluggedIn, [ref]$tmpAc)) { $origAcMode = $tmpAc }
+$tmpDc = [Guid]::Empty; if ($NP::TryGetConfiguredPowerMode($SRC::Battery, [ref]$tmpDc)) { $origDcMode = $tmpDc }
 try {
     # 2. Test Power Manager & Baseline Backup
     Write-Host ""
@@ -147,7 +158,9 @@ try {
     Write-Host "[OK] Thermal telemetry verification passed." -ForegroundColor Green
 } finally {
     if ($null -ne $monitor) { $monitor.Dispose() }
-    if ($null -ne $powerManager) { $powerManager.RestoreStockSettings() | Out-Null; $powerManager.Dispose() }
+    if ($null -ne $powerManager) { $powerManager.Dispose() }
+    if ($null -ne $origAcMode) { $null = $NP::SetConfiguredPowerMode($SRC::PluggedIn, $origAcMode) }
+    if ($null -ne $origDcMode) { $null = $NP::SetConfiguredPowerMode($SRC::Battery, $origDcMode) }
 }
 
 Write-Host ""

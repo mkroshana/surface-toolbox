@@ -54,14 +54,14 @@ Unlike standard PCs with SuperI/O PWM registers, modern Intel Surface devices (s
 | `CID` | Operation | `HasResponse` | Input Bytes (`Hex`) | Output Buffer | Driver Reference |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | `0x01` | **Read Live Tachometer RPM** | `0x01` | `05 01 01 01 01 00 00` (7B) | `2 bytes` (`uint16` live rotor RPM) | `SurfaceSystemTelemetryDriver.sys` (`RVA 0x8FD4`) |
-| `0x0B` | **Set Target Fan RPM** | `0x00` | `05 01 01 00 0B 02 00 <lo> <hi>` (9B, `uint16` RPM; `0` = Auto) | `null` (`0B`) | `SurfaceSmfClient.sys` (`RVA 0x389D0`) |
-| `0x0C` | **Set Fan Max SPL (Sones)** | `0x00` | `05 01 01 00 0C 04 00 <float32>` (11B) | `null` (`0B`) | `SurfaceSmfClient.sys` (`RVA 0x38720`) |
+| `0x0B` | **Set Min Fan RPM (Floor)** | `0x00` | `05 01 01 00 0B 02 00 <lo> <hi>` (9B, `uint16` RPM; `0` = Auto) | `null` (`0B`) | `SurfaceSmfClient.sys` (`RVA 0x389D0`) |
+| `0x0C` | **Set Max Fan SPL (Ceiling, dB(A))** | `0x00` | `05 01 01 00 0C 04 00 <float32>` (11B; `0.0f` = clear ceiling) | `null` (`0B`) | `SurfaceSmfClient.sys` (`RVA 0x38720`) |
 | `0x0E` | **Set Fan Profile** | `0x00` | `05 01 01 00 0E 01 00 <uint8>` (8B; `2`=Balanced, `3`=Better, `4`=Best) | `null` (`0B`) | `SurfaceSmfClient.sys` (`RVA 0x38C74`) |
 | `0x0F` | **Set CS Fan Request** | `0x00` | `05 01 01 00 0F 01 00 <uint8>` (8B) | `null` (`0B`) | `SurfaceSmfClient.sys` (`RVA 0x384A8`) |
 
-> **Hardware Behavior Note:** From a dead stop (`0 RPM`), the Surface Pro 9 SAM firmware applies a ~4.5-second startup delay and a ~350–500 RPM/sec slew-rate filter. Because `SMF Core` can periodically re-send its computed RPM, a manual RPM override refreshes `CID = 0x0B` on each 1-second poll cycle and restores `0 RPM` (`Auto`) on fan reset or application exit.
+> **Hardware Behavior Note:** Manual fan targets (`2200–6000 RPM`) drive both the minimum RPM floor (`CID = 0x0B`) and the acoustic ceiling (`CID = 0x0C`, mapped via the EC's linear SPL-to-RPM calibration from `CID = 0x06`), refreshed every second on a dedicated keep-alive timer. `CID = 0x0C` caps the fan downward on both AC and battery down to the EC's `20%` PWM floor (`~2170 RPM`), and is automatically released (`0.0f`) by the thermal safety guardrail if peak temperature reaches `85 °C` (or `82 °C` while throttling). Both `0x0B = 0` and `0x0C = 0.0f` are cleared on fan reset, stock restore, app exit, session ending, or crash recovery.
 >
-> **Measured on a warm, charging Surface Pro 9 (2026-11-13):** while the firmware's own thermal control is driving the fan, `CID = 0x0B` is accepted but has no effect, above or below the current speed and even when re-sent ten times a second. `O_FAN1_ACTIVE_RPM` reads `0` in that state, so the SAM is running its own curve. The app compares the tachometer with the requested RPM and reports when a target is not being applied. Setting the SAM fan profile directly (`CID = 0x0E`) with the power mode left alone moved the fan by only about 100 RPM.
+> **Measured on Surface Pro 9:** from a dead stop (`0 RPM`, `< 39 °C`), `CID = 0x0B` spins the fan up after a ~4.5-second delay. Once the EC's own thermal control loop is active (`≥ 39 °C`), the firmware ignores upward `CID = 0x0B` requests while still honoring downward `CID = 0x0C` ceilings. The app compares the live tachometer with the requested RPM and reports when the EC is holding the fan under its own curve.
 
 ---
 
@@ -131,7 +131,7 @@ Calling `PowerSetActiveOverlayScheme(ref Guid overlayGuid)` immediately transiti
 
 ### Compiled Executable Location
 ```text
-c:\GitHub\Surface-Toolbox\src\SurfaceToolbox.UI\bin\Release\net8.0-windows\SurfaceToolbox.exe
+src\SurfaceToolbox.UI\bin\Release\net8.0-windows\SurfaceToolbox.exe
 ```
 
 ### Commands

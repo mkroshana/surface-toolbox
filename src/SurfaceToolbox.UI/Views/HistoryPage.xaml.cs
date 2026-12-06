@@ -8,8 +8,8 @@ namespace SurfaceToolbox.UI.Views
         {
             InitializeComponent();
 
-            // Readings are recorded all the time; the charts are only redrawn while this page is shown.
-            Loaded += (_, _) => (DataContext as HistoryViewModel)?.SetVisible(true);
+            // Readings are recorded all the time; redraw charts only while the page is visible.
+            IsVisibleChanged += (_, _) => (DataContext as HistoryViewModel)?.SetVisible(IsVisible);
             Unloaded += (_, _) => (DataContext as HistoryViewModel)?.SetVisible(false);
         }
     }

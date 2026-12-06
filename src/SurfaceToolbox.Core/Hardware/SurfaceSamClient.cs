@@ -32,14 +32,19 @@ namespace SurfaceToolbox.Core.Hardware
 
         private const long HandleRetryIntervalMs = 5000;
 
+        // Win32 error codes indicating an open device handle is no longer valid and must be reopened.
+        private const int ERROR_FILE_NOT_FOUND = 2;
+        private const int ERROR_INVALID_HANDLE = 6;
+        private const int ERROR_DEVICE_NOT_CONNECTED = 1167;
+        private const int ERROR_DEVICE_REMOVED = 1617;
+
         private readonly object _syncRoot = new();
+        private readonly System.Collections.Generic.Dictionary<byte, (float Slope, float Intercept)> _calibrationCache = new();
+        private readonly System.Collections.Generic.HashSet<byte> _activeCeilings = new();
         private IntPtr _sshHandle = IntPtr.Zero;
         private IntPtr _smfHandle = IntPtr.Zero;
         private long _lastSshOpenAttemptMs;
         private long _lastSmfOpenAttemptMs;
-        private bool _calibrationLoaded;
-        private float _splSlope;
-        private float _splIntercept;
         private bool _disposed;
 
         [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
@@ -110,8 +115,12 @@ namespace SurfaceToolbox.Core.Hardware
         }
 
         public bool TryReadFanRpm(out int rpm, byte fanInstance = 1)
+            => TryReadFanRpm(out rpm, out _, fanInstance);
+
+        public bool TryReadFanRpm(out int rpm, out bool isDirectSam, byte fanInstance = 1)
         {
             rpm = 0;
+            isDirectSam = false;
             lock (_syncRoot)
             {
                 if (EnsureSshHandle())
@@ -119,9 +128,10 @@ namespace SurfaceToolbox.Core.Hardware
                     // TC=0x05 (Fan), TID=0x01, IID=fanInstance, HasResponse=0x01, CID=0x01, PayloadLen=0x0000
                     byte[] inBuf = { 0x05, 0x01, fanInstance, 0x01, 0x01, 0x00, 0x00 };
                     byte[] outBuf = new byte[2];
-                    if (DeviceIoControl(_sshHandle, IOCTL_SSH_SEND_COMMAND_TO_TARGET, inBuf, (uint)inBuf.Length, outBuf, (uint)outBuf.Length, out uint bytesRet, IntPtr.Zero) && bytesRet >= 2)
+                    if (InvokeSshIoctl(inBuf, outBuf, out uint bytesRet) && bytesRet >= 2)
                     {
                         rpm = BitConverter.ToUInt16(outBuf, 0);
+                        isDirectSam = true;
                         return true;
                     }
                 }
@@ -152,7 +162,7 @@ namespace SurfaceToolbox.Core.Hardware
                 byte hi = (byte)((effectiveRpm >> 8) & 0xFF);
                 // TC=0x05 (Fan), TID=0x01, IID=fanInstance, HasResponse=0x00, CID=0x0B (SetMinFanRpm), PayloadLen=0x0002
                 byte[] inBuf = { 0x05, 0x01, fanInstance, 0x00, 0x0B, 0x02, 0x00, lo, hi };
-                return DeviceIoControl(_sshHandle, IOCTL_SSH_SEND_COMMAND_TO_TARGET, inBuf, (uint)inBuf.Length, null, 0, out _, IntPtr.Zero);
+                return InvokeSshIoctl(inBuf, null, out _);
             }
         }
 
@@ -170,7 +180,15 @@ namespace SurfaceToolbox.Core.Hardware
                 byte[] splBytes = BitConverter.GetBytes(maxSpl);
                 // TC=0x05 (Fan), TID=0x01, IID=fanInstance, HasResponse=0x00, CID=0x0C (SetMaxFanSpl), PayloadLen=0x0004
                 byte[] inBuf = { 0x05, 0x01, fanInstance, 0x00, 0x0C, 0x04, 0x00, splBytes[0], splBytes[1], splBytes[2], splBytes[3] };
-                return DeviceIoControl(_sshHandle, IOCTL_SSH_SEND_COMMAND_TO_TARGET, inBuf, (uint)inBuf.Length, null, 0, out _, IntPtr.Zero);
+                bool ok = InvokeSshIoctl(inBuf, null, out _);
+                if (ok)
+                {
+                    if (maxSpl > 0.0f)
+                        _activeCeilings.Add(fanInstance);
+                    else
+                        _activeCeilings.Remove(fanInstance);
+                }
+                return ok;
             }
         }
 
@@ -181,11 +199,11 @@ namespace SurfaceToolbox.Core.Hardware
         {
             lock (_syncRoot)
             {
-                if (_calibrationLoaded)
+                if (_calibrationCache.TryGetValue(fanInstance, out var cached))
                 {
-                    splSlope = _splSlope;
-                    splIntercept = _splIntercept;
-                    return _splSlope > 1.0f;
+                    splSlope = cached.Slope;
+                    splIntercept = cached.Intercept;
+                    return cached.Slope > 1.0f;
                 }
 
                 splSlope = 0;
@@ -196,16 +214,14 @@ namespace SurfaceToolbox.Core.Hardware
                 // TC=0x05 (Fan), TID=0x01, IID=fanInstance, HasResponse=0x01, CID=0x06, PayloadLen=0x0000
                 byte[] inBuf = { 0x05, 0x01, fanInstance, 0x01, 0x06, 0x00, 0x00 };
                 byte[] outBuf = new byte[26];
-                if (DeviceIoControl(_sshHandle, IOCTL_SSH_SEND_COMMAND_TO_TARGET, inBuf, (uint)inBuf.Length, outBuf, (uint)outBuf.Length, out uint bytesRet, IntPtr.Zero) && bytesRet >= 22)
+                if (InvokeSshIoctl(inBuf, outBuf, out uint bytesRet) && bytesRet >= 22)
                 {
                     float slope = BitConverter.ToSingle(outBuf, 14);
                     float intercept = BitConverter.ToSingle(outBuf, 18);
                     if (!float.IsNaN(slope) && !float.IsInfinity(slope) && slope > 1.0f &&
                         !float.IsNaN(intercept) && !float.IsInfinity(intercept))
                     {
-                        _splSlope = slope;
-                        _splIntercept = intercept;
-                        _calibrationLoaded = true;
+                        _calibrationCache[fanInstance] = (slope, intercept);
                         splSlope = slope;
                         splIntercept = intercept;
                         return true;
@@ -219,28 +235,48 @@ namespace SurfaceToolbox.Core.Hardware
         /// <summary>
         /// Drives both the minimum RPM floor (CID=0x0B) and the maximum SPL ceiling (CID=0x0C) so
         /// the fan can be controlled both up and down, including when plugged in and charging.
-        /// Passing 0 clears both overrides.
+        /// Passing 0 clears both overrides. When <paramref name="applyCeiling"/> is false, the
+        /// acoustic ceiling is cleared (0.0f) while keeping the RPM floor active.
         /// </summary>
-        public bool TrySetFanTargetRpm(ushort targetRpm, byte fanInstance = 1)
+        public bool TrySetFanTargetRpm(ushort targetRpm, byte fanInstance = 1, bool applyCeiling = true)
         {
             if (targetRpm == 0)
             {
+                bool hadCeiling;
+                lock (_syncRoot) { hadCeiling = _activeCeilings.Contains(fanInstance); }
+
                 bool floorCleared = TrySetFanRpm(0, fanInstance);
                 bool ceilingCleared = TrySetMaxFanSpl(0.0f, fanInstance);
-                return floorCleared || ceilingCleared;
+                return floorCleared && (ceilingCleared || !hadCeiling);
             }
 
             ushort effectiveRpm = Math.Clamp(targetRpm, MinManualFanRpm, MaxManualFanRpm);
             bool floorSet = TrySetFanRpm(effectiveRpm, fanInstance);
-            bool ceilingSet = false;
+
+            if (!applyCeiling)
+            {
+                bool hadCeiling;
+                lock (_syncRoot) { hadCeiling = _activeCeilings.Contains(fanInstance); }
+                bool ceilingCleared = TrySetMaxFanSpl(0.0f, fanInstance);
+                return floorSet && (ceilingCleared || !hadCeiling);
+            }
 
             if (TryReadFanCalibration(out float slope, out float intercept, fanInstance))
             {
-                float targetSpl = Math.Clamp((effectiveRpm - intercept) / slope, 14.0f, 45.0f);
-                ceilingSet = TrySetMaxFanSpl(targetSpl, fanInstance);
+                float computedSpl = (effectiveRpm - intercept) / slope;
+                if (computedSpl > 45.0f)
+                {
+                    // Do not clamp the ceiling below the requested floor; clear the ceiling instead.
+                    bool ceilingCleared = TrySetMaxFanSpl(0.0f, fanInstance);
+                    return floorSet && ceilingCleared;
+                }
+
+                float targetSpl = Math.Max(computedSpl, 14.0f);
+                bool ceilingSet = TrySetMaxFanSpl(targetSpl, fanInstance);
+                return floorSet && ceilingSet;
             }
 
-            return floorSet || ceilingSet;
+            return floorSet;
         }
 
         public bool TrySetFanProfile(byte profile, byte fanInstance = 1)
@@ -252,7 +288,7 @@ namespace SurfaceToolbox.Core.Hardware
 
                 // TC=0x05 (Fan), TID=0x01, IID=fanInstance, HasResponse=0x00, CID=0x0E, PayloadLen=0x0001
                 byte[] inBuf = { 0x05, 0x01, fanInstance, 0x00, 0x0E, 0x01, 0x00, profile };
-                return DeviceIoControl(_sshHandle, IOCTL_SSH_SEND_COMMAND_TO_TARGET, inBuf, (uint)inBuf.Length, null, 0, out _, IntPtr.Zero);
+                return InvokeSshIoctl(inBuf, null, out _);
             }
         }
 
@@ -317,7 +353,7 @@ namespace SurfaceToolbox.Core.Hardware
                 // cmd = 0 (Read), subcmd = 0 (DataGet) are already 0 in inBuf[20..27]
 
                 byte[] outBuf = new byte[16];
-                if (DeviceIoControl(_smfHandle, IOCTL_SMF_CHANNEL_ACTION, inBuf, (uint)inBuf.Length, outBuf, (uint)outBuf.Length, out uint bytesRet, IntPtr.Zero) && bytesRet >= 8)
+                if (InvokeSmfIoctl(inBuf, outBuf, out uint bytesRet) && bytesRet >= 8)
                 {
                     value = BitConverter.ToInt64(outBuf, 0);
                     return true;
@@ -325,6 +361,56 @@ namespace SurfaceToolbox.Core.Hardware
 
                 return false;
             }
+        }
+
+        private bool InvokeSshIoctl(byte[] inBuf, byte[]? outBuf, out uint bytesRet)
+        {
+            uint outLen = outBuf != null ? (uint)outBuf.Length : 0;
+            if (DeviceIoControl(_sshHandle, IOCTL_SSH_SEND_COMMAND_TO_TARGET, inBuf, (uint)inBuf.Length, outBuf, outLen, out bytesRet, IntPtr.Zero))
+                return true;
+
+            if (IsStaleHandleError(Marshal.GetLastWin32Error()))
+            {
+                ResetHandle(ref _sshHandle);
+                if (EnsureSshHandle())
+                {
+                    return DeviceIoControl(_sshHandle, IOCTL_SSH_SEND_COMMAND_TO_TARGET, inBuf, (uint)inBuf.Length, outBuf, outLen, out bytesRet, IntPtr.Zero);
+                }
+            }
+
+            return false;
+        }
+
+        private bool InvokeSmfIoctl(byte[] inBuf, byte[] outBuf, out uint bytesRet)
+        {
+            if (DeviceIoControl(_smfHandle, IOCTL_SMF_CHANNEL_ACTION, inBuf, (uint)inBuf.Length, outBuf, (uint)outBuf.Length, out bytesRet, IntPtr.Zero))
+                return true;
+
+            if (IsStaleHandleError(Marshal.GetLastWin32Error()))
+            {
+                ResetHandle(ref _smfHandle);
+                if (EnsureSmfHandle())
+                {
+                    return DeviceIoControl(_smfHandle, IOCTL_SMF_CHANNEL_ACTION, inBuf, (uint)inBuf.Length, outBuf, (uint)outBuf.Length, out bytesRet, IntPtr.Zero);
+                }
+            }
+
+            return false;
+        }
+
+        private static bool IsStaleHandleError(int err) =>
+            err == ERROR_INVALID_HANDLE ||
+            err == ERROR_FILE_NOT_FOUND ||
+            err == ERROR_DEVICE_NOT_CONNECTED ||
+            err == ERROR_DEVICE_REMOVED;
+
+        private static void ResetHandle(ref IntPtr handle)
+        {
+            if (IsValidHandle(handle))
+            {
+                try { CloseHandle(handle); } catch { }
+            }
+            handle = IntPtr.Zero;
         }
 
         private bool EnsureSshHandle()
@@ -407,10 +493,6 @@ namespace SurfaceToolbox.Core.Hardware
                             {
                                 return entry;
                             }
-                        }
-                        if (entries.Length > 0)
-                        {
-                            return entries[0];
                         }
                     }
                 }

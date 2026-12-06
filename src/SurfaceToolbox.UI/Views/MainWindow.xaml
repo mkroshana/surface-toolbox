@@ -10,7 +10,7 @@
         Title="Surface Toolbox"
         Icon="pack://application:,,,/Assets/app.ico"
         Height="820" Width="1100"
-        MinHeight="780" MinWidth="1060"
+        MinHeight="560" MinWidth="760"
         WindowStartupLocation="CenterScreen"
         Background="{StaticResource AppBackground}"
         Foreground="{StaticResource TextPrimary}"

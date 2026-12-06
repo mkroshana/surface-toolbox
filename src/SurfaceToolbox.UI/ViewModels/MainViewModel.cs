@@ -24,7 +24,7 @@ namespace SurfaceToolbox.UI.ViewModels
         private double _cpuPerformance = 15;
         private int _currentFanRpm;
         private int _targetFanRpm;
-        private int _manualSliderRpm = 3400;
+        private int _manualSliderRpm;
         private int _smfFanProfile = 2;
         private FanTargetState _fanTargetState;
         private double _pl1Watts = 13;
@@ -131,12 +131,14 @@ namespace SurfaceToolbox.UI.ViewModels
         }
 
         public string FanStateSubtitle => _isDirectSamAvailable && _targetFanRpm > 0
-            ? _fanTargetState switch
-            {
-                FanTargetState.HeldAboveTarget => $"Target {_targetFanRpm} RPM (EC Thermal Floor)",
-                FanTargetState.NotApplied => $"Target {_targetFanRpm} RPM (EC Controlled)",
-                _ => $"Target {_targetFanRpm} RPM (SAM Direct)"
-            }
+            ? (_powerManager.IsThermalSafetyActive
+                ? $"Target {_targetFanRpm} RPM (Thermal Safety)"
+                : _fanTargetState switch
+                {
+                    FanTargetState.HeldAboveTarget => $"Target {_targetFanRpm} RPM (EC Thermal Floor)",
+                    FanTargetState.NotApplied => $"Target {_targetFanRpm} RPM (EC Controlled)",
+                    _ => $"Target {_targetFanRpm} RPM (SAM Direct)"
+                })
             : $"Auto Curve (SMF Profile {_smfFanProfile})";
 
         public int ManualSliderRpm
@@ -145,23 +147,9 @@ namespace SurfaceToolbox.UI.ViewModels
             set
             {
                 int rounded = (int)(Math.Round(value / 100.0) * 100);
-                int normalized;
-                if (rounded <= 0)
-                {
-                    normalized = 0;
-                }
-                else if (rounded < SurfaceSamClient.MinManualFanRpm)
-                {
-                    // When dragging up from 0, jump to MinManualFanRpm (2000 RPM).
-                    // When dragging down below 2000 RPM, snap to 0 if <= 1000, else 2000 RPM.
-                    normalized = _manualSliderRpm == 0 || rounded > 1000
-                        ? SurfaceSamClient.MinManualFanRpm
-                        : 0;
-                }
-                else
-                {
-                    normalized = Math.Min(rounded, (int)SurfaceSamClient.MaxManualFanRpm);
-                }
+                int normalized = rounded <= 0
+                    ? 0
+                    : Math.Clamp(rounded, (int)SurfaceSamClient.MinManualFanRpm, (int)SurfaceSamClient.MaxManualFanRpm);
 
                 if (SetField(ref _manualSliderRpm, normalized))
                 {
@@ -421,10 +409,7 @@ namespace SurfaceToolbox.UI.ViewModels
             if (ok)
             {
                 TargetFanRpm = _powerManager.ActiveTargetRpm;
-                if (_manualSliderRpm == 0)
-                {
-                    ManualSliderRpm = 3400;
-                }
+                ManualSliderRpm = _powerManager.ActiveTargetRpm;
                 string? failure = DescribeLastFailure();
                 StatusMessage = failure != null
                     ? $"Stock restore only partly applied: {failure}."
@@ -441,16 +426,14 @@ namespace SurfaceToolbox.UI.ViewModels
         // step succeeded, so the status line never reports a clean success after a failure.
         private string? DescribeLastFailure()
         {
-            bool overlayFailed = _powerManager.LastOverlayFailed;
-            bool fanFailed = _powerManager.LastFanCommandFailed;
-
-            if (overlayFailed && fanFailed)
-                return "the Windows power mode and the SAM fan command both failed";
-            if (overlayFailed)
-                return "the Windows power mode could not be changed";
-            if (fanFailed)
-                return "the SAM fan command failed";
-            return null;
+            var failures = new System.Collections.Generic.List<string>(3);
+            if (_powerManager.LastOverlayFailed)
+                failures.Add("Windows power mode could not be changed");
+            if (_powerManager.LastPlanWriteFailed)
+                failures.Add("power plan settings could not be written");
+            if (_powerManager.LastFanCommandFailed)
+                failures.Add("the SAM fan command failed");
+            return failures.Count > 0 ? string.Join("; ", failures) : null;
         }
 
         // The SAM accepts an RPM command even when its own thermal control then ignores it, so the

@@ -47,6 +47,8 @@ $throttleDc = 100
 $throttleMinAc = $null
 $throttleMinDc = $null
 $effectiveOverlayGuid = "00000000-0000-0000-0000-000000000000"
+$acOverlayGuid = $null
+$dcOverlayGuid = $null
 
 if (Test-Path $backupFile) {
     try {
@@ -64,6 +66,8 @@ if (Test-Path $backupFile) {
         if ($null -ne $json.ProcThrottleMinAc -and $json.ProcThrottleMinAc -ge 0)         { $throttleMinAc = $json.ProcThrottleMinAc }
         if ($null -ne $json.ProcThrottleMinDc -and $json.ProcThrottleMinDc -ge 0)         { $throttleMinDc = $json.ProcThrottleMinDc }
         if ($json.EffectiveOverlayGuid)                                                   { $effectiveOverlayGuid = [string]$json.EffectiveOverlayGuid }
+        if ($json.AcOverlayGuid)                                                          { $acOverlayGuid = [string]$json.AcOverlayGuid }
+        if ($json.DcOverlayGuid)                                                          { $dcOverlayGuid = [string]$json.DcOverlayGuid }
         Write-Host "[+] Loaded initial baseline backup from: $backupFile" -ForegroundColor Green
     } catch {
         Write-Host "[-] Warning: Could not read backup file, using standard Surface OEM defaults." -ForegroundColor Yellow
@@ -93,9 +97,27 @@ public static class SurfaceNativeRestore
     [DllImport("powrprof.dll", EntryPoint = "PowerSetActiveOverlayScheme", SetLastError = true)]
     private static extern uint PowerSetActiveOverlaySchemeNative(ref Guid OverlaySchemeGuid);
 
+    [DllImport("powrprof.dll")]
+    private static extern uint PowerSetUserConfiguredACPowerMode(ref Guid PowerModeGuid);
+
+    [DllImport("powrprof.dll")]
+    private static extern uint PowerSetUserConfiguredDCPowerMode(ref Guid PowerModeGuid);
+
     public static uint PowerSetActiveOverlayScheme(Guid overlaySchemeGuid)
     {
         return PowerSetActiveOverlaySchemeNative(ref overlaySchemeGuid);
+    }
+
+    public static uint TrySetAcPowerMode(Guid mode)
+    {
+        try { return PowerSetUserConfiguredACPowerMode(ref mode); }
+        catch (EntryPointNotFoundException) { return 50; }
+    }
+
+    public static uint TrySetDcPowerMode(Guid mode)
+    {
+        try { return PowerSetUserConfiguredDCPowerMode(ref mode); }
+        catch (EntryPointNotFoundException) { return 50; }
     }
 
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
@@ -167,11 +189,14 @@ public static class SurfaceNativeRestore
         try
         {
             uint ret;
+            // Clear minimum RPM floor (CID 0x0B = 0), clear acoustic SPL ceiling (CID 0x0C = 0.0f), and set Balanced profile (CID 0x0E = 2)
             byte[] rpmZero = { 0x05, 0x01, 0x01, 0x00, 0x0B, 0x02, 0x00, 0x00, 0x00 };
+            byte[] splZero = { 0x05, 0x01, 0x01, 0x00, 0x0C, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00 };
             byte[] profTwo = { 0x05, 0x01, 0x01, 0x00, 0x0E, 0x01, 0x00, 0x02 };
             bool ok1 = DeviceIoControl(h, IOCTL_SSH_SEND_COMMAND_TO_TARGET, rpmZero, (uint)rpmZero.Length, null, 0, out ret, IntPtr.Zero);
-            bool ok2 = DeviceIoControl(h, IOCTL_SSH_SEND_COMMAND_TO_TARGET, profTwo, (uint)profTwo.Length, null, 0, out ret, IntPtr.Zero);
-            return ok1 && ok2;
+            bool ok2 = DeviceIoControl(h, IOCTL_SSH_SEND_COMMAND_TO_TARGET, splZero, (uint)splZero.Length, null, 0, out ret, IntPtr.Zero);
+            bool ok3 = DeviceIoControl(h, IOCTL_SSH_SEND_COMMAND_TO_TARGET, profTwo, (uint)profTwo.Length, null, 0, out ret, IntPtr.Zero);
+            return ok1 && ok2 && ok3;
         }
         finally
         {
@@ -206,18 +231,39 @@ $parsedGuid = [Guid]::Empty
 if (-not [Guid]::TryParse($effectiveOverlayGuid, [ref]$parsedGuid)) {
     $parsedGuid = [Guid]::Empty
 }
-Write-Host "[*] Restoring Windows 11 Power Overlay Scheme ($parsedGuid)..." -ForegroundColor Gray
-$overlayRet = [SurfaceNativeRestore]::PowerSetActiveOverlayScheme($parsedGuid)
-if ($overlayRet -eq 0) {
-    Write-Host "[OK] Restored Windows 11 Power Overlay Scheme ($parsedGuid)." -ForegroundColor Green
+$parsedAcGuid = $parsedGuid
+if ($acOverlayGuid -and [Guid]::TryParse($acOverlayGuid, [ref]$parsedAcGuid)) { } else { $parsedAcGuid = $parsedGuid }
+$parsedDcGuid = $parsedGuid
+if ($dcOverlayGuid -and [Guid]::TryParse($dcOverlayGuid, [ref]$parsedDcGuid)) { } else { $parsedDcGuid = $parsedGuid }
+
+Write-Host "[*] Restoring Windows 11 Power Overlay Schemes (AC: $parsedAcGuid, DC: $parsedDcGuid)..." -ForegroundColor Gray
+$acRet = [SurfaceNativeRestore]::TrySetAcPowerMode($parsedAcGuid)
+$dcRet = [SurfaceNativeRestore]::TrySetDcPowerMode($parsedDcGuid)
+if ($acRet -eq 50 -or $dcRet -eq 50) {
+    # Older Windows build without per-source exports: fall back to the active overlay API.
+    $overlayRet = [SurfaceNativeRestore]::PowerSetActiveOverlayScheme($parsedGuid)
+    if ($overlayRet -eq 0) {
+        Write-Host "[OK] Restored active Windows 11 Power Overlay Scheme ($parsedGuid)." -ForegroundColor Green
+    } else {
+        Write-Host "[WARN] PowerSetActiveOverlayScheme returned win32 code: $overlayRet" -ForegroundColor Yellow
+    }
+} elseif ($acRet -eq 0 -and $dcRet -eq 0) {
+    Write-Host "[OK] Restored Windows 11 Power Overlay Schemes (AC: $parsedAcGuid, DC: $parsedDcGuid)." -ForegroundColor Green
 } else {
-    Write-Host "[WARN] PowerSetActiveOverlayScheme returned win32 code: $overlayRet" -ForegroundColor Yellow
+    Write-Host "[WARN] Per-source overlay restore returned AC=$acRet, DC=$dcRet." -ForegroundColor Yellow
 }
 
-if ([SurfaceNativeRestore]::ResetSamFan()) {
-    Write-Host "[OK] Reset Surface SAM Fan to 0 RPM (Auto) and Balanced thermal profile." -ForegroundColor Green
+$samResetOk = [SurfaceNativeRestore]::ResetSamFan()
+if ($samResetOk) {
+    Write-Host "[OK] Reset Surface SAM Fan to 0 RPM (Auto), cleared SPL ceiling, and restored Balanced profile." -ForegroundColor Green
+    # Remove any pending session baseline only once SAM is also clean; otherwise keep the recovery
+    # marker so the next elevated app launch clears any leftover fan override on startup.
+    $sessionBaselineFile = "$env:LOCALAPPDATA\SurfaceToolbox\session_baseline.json"
+    if (Test-Path $sessionBaselineFile) {
+        Remove-Item $sessionBaselineFile -Force -ErrorAction SilentlyContinue
+    }
 } else {
-    Write-Host "[WARN] Could not open Surface SAM controller (MSHW0084) to reset fan override. Run this script as Administrator if a manual/Turbo fan speed was active." -ForegroundColor Yellow
+    Write-Host "[WARN] Could not open Surface SAM controller (MSHW0084) to reset fan override. Run this script as Administrator if a manual fan speed was active." -ForegroundColor Yellow
 }
 
 Write-Host ""

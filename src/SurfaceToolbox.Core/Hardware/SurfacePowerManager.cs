@@ -15,6 +15,12 @@ namespace SurfaceToolbox.Core.Hardware
         // Worst case from a stopped or full-speed fan: ~4.5 s firmware start delay plus ramp/descent.
         private const long FanTargetSettleMs = 35000;
 
+        // Thermal guardrail: if a manual acoustic ceiling (CID 0x0C) is holding the fan down while
+        // temperatures climb near thermal throttling, release the ceiling until the device cools.
+        private const double ThermalSafetyReleaseCelsius = 85.0;
+        private const double ThermalSafetyThrottleReleaseCelsius = 82.0;
+        private const double ThermalSafetyReengageCelsius = 78.0;
+
         private Guid _activeSchemeGuid;
         private StockSettingsBackup _stockBackup = new();
         private SessionBaseline? _sessionBaseline;
@@ -26,6 +32,7 @@ namespace SurfaceToolbox.Core.Hardware
         private volatile ushort _activeTargetRpm;
         private volatile byte _activeSamFanProfile = 2;
         private volatile bool _keepAliveRpmActive;
+        private volatile bool _thermalSafetyCeilingReleased;
         private bool _samModified;
         private bool _powerModified;
         private bool _disposed;
@@ -65,6 +72,12 @@ namespace SurfaceToolbox.Core.Hardware
         /// fan RPM command failed.
         /// </summary>
         public bool LastFanCommandFailed { get; private set; }
+
+        /// <summary>True when the most recent profile apply failed to write a power-plan index.</summary>
+        public bool LastPlanWriteFailed { get; private set; }
+
+        /// <summary>True when the thermal safety guardrail has temporarily released the SAM acoustic ceiling.</summary>
+        public bool IsThermalSafetyActive => _thermalSafetyCeilingReleased;
 
         /// <summary>
         /// Compares the measured fan speed with the RPM last requested from the SAM. The SAM accepts
@@ -187,6 +200,14 @@ namespace SurfaceToolbox.Core.Hardware
             {
                 backup.EffectiveOverlayGuid = effectiveOverlay.ToString();
             }
+            if (GetConfiguredOverlay(PowerSource.PluggedIn) is Guid acOverlay)
+            {
+                backup.AcOverlayGuid = acOverlay.ToString();
+            }
+            if (GetConfiguredOverlay(PowerSource.Battery) is Guid dcOverlay)
+            {
+                backup.DcOverlayGuid = dcOverlay.ToString();
+            }
 
             if (NativePower.PowerReadACValueIndex(IntPtr.Zero, ref scheme, ref overlaySubgroup, ref overlaySetting, out uint overlayAc) == NativePower.ERROR_SUCCESS)
             {
@@ -216,12 +237,7 @@ namespace SurfaceToolbox.Core.Hardware
             }
 
             _stockBackup = backup;
-            try
-            {
-                string json = JsonSerializer.Serialize(_stockBackup, new JsonSerializerOptions { WriteIndented = true });
-                File.WriteAllText(_backupFilePath, json);
-            }
-            catch { }
+            WriteJsonAtomic(_backupFilePath, _stockBackup);
         }
 
         /// <summary>Applies a power mode to the power source in use.</summary>
@@ -236,6 +252,12 @@ namespace SurfaceToolbox.Core.Hardware
         /// </summary>
         public bool ApplyProfile(CoolingProfile profile, PowerSource source)
         {
+            lock (_fanLock)
+            {
+                if (_disposed)
+                    return false;
+            }
+
             RefreshActiveScheme();
             Guid scheme = _activeSchemeGuid;
             Guid overlaySubgroup = NativePower.GUID_SURFACE_OVERLAY_SUBGROUP;
@@ -247,16 +269,19 @@ namespace SurfaceToolbox.Core.Hardware
             // 1. Write the legacy Surface overlay value and processor max throttle for this source
             CaptureSessionBaseline(scheme, source);
             _powerModified = true;
+            uint writeOverlayResult;
+            uint writeThrottleResult;
             if (source == PowerSource.PluggedIn)
             {
-                NativePower.PowerWriteACValueIndex(IntPtr.Zero, ref scheme, ref overlaySubgroup, ref overlaySetting, profile.SurfaceOverlayAcIndex);
-                NativePower.PowerWriteACValueIndex(IntPtr.Zero, ref scheme, ref procSubgroup, ref procThrottleMax, profile.ProcThrottleMaxAc);
+                writeOverlayResult = NativePower.PowerWriteACValueIndex(IntPtr.Zero, ref scheme, ref overlaySubgroup, ref overlaySetting, profile.SurfaceOverlayAcIndex);
+                writeThrottleResult = NativePower.PowerWriteACValueIndex(IntPtr.Zero, ref scheme, ref procSubgroup, ref procThrottleMax, profile.ProcThrottleMaxAc);
             }
             else
             {
-                NativePower.PowerWriteDCValueIndex(IntPtr.Zero, ref scheme, ref overlaySubgroup, ref overlaySetting, profile.SurfaceOverlayDcIndex);
-                NativePower.PowerWriteDCValueIndex(IntPtr.Zero, ref scheme, ref procSubgroup, ref procThrottleMax, profile.ProcThrottleMaxDc);
+                writeOverlayResult = NativePower.PowerWriteDCValueIndex(IntPtr.Zero, ref scheme, ref overlaySubgroup, ref overlaySetting, profile.SurfaceOverlayDcIndex);
+                writeThrottleResult = NativePower.PowerWriteDCValueIndex(IntPtr.Zero, ref scheme, ref procSubgroup, ref procThrottleMax, profile.ProcThrottleMaxDc);
             }
+            LastPlanWriteFailed = writeOverlayResult != NativePower.ERROR_SUCCESS || writeThrottleResult != NativePower.ERROR_SUCCESS;
             uint schemeResult = NativePower.PowerSetActiveScheme(IntPtr.Zero, ref scheme);
 
             // 2. Set this source's Windows power mode (for the source in use this updates SMF Core
@@ -315,7 +340,7 @@ namespace SurfaceToolbox.Core.Hardware
                 if (!_samClient.IsDirectSamAvailable)
                     return false;
 
-                bool rpmSet = _samClient.TrySetFanTargetRpm(effectiveRpm);
+                bool rpmSet = _samClient.TrySetFanTargetRpm(effectiveRpm, applyCeiling: true);
                 LastFanCommandFailed = !rpmSet;
                 if (!rpmSet)
                     return false; // Any earlier target and its keep-alive stay as they were.
@@ -326,11 +351,15 @@ namespace SurfaceToolbox.Core.Hardware
                     Interlocked.Exchange(ref _targetSetTickMs, Environment.TickCount64);
                     _activeTargetRpm = effectiveRpm;
                     _keepAliveRpmActive = true;
+                    _thermalSafetyCeilingReleased = false;
+                    RecordFanOverrideState(true);
                 }
                 else
                 {
                     _activeTargetRpm = 0;
                     _keepAliveRpmActive = false;
+                    _thermalSafetyCeilingReleased = false;
+                    RecordFanOverrideState(false);
                 }
 
                 return true;
@@ -355,19 +384,66 @@ namespace SurfaceToolbox.Core.Hardware
                 if (_disposed)
                     return false;
 
-                _keepAliveRpmActive = false;
-                _activeTargetRpm = 0;
-
+                LastFanCommandFailed = false;
                 if (!_samClient.IsDirectSamAvailable)
                     return false;
 
+                // Stop keep-alive before clearing so a partial clear failure never re-applies the
+                // old override on the next tick; keep _samModified and the disk marker set on failure.
+                _keepAliveRpmActive = false;
+                _activeTargetRpm = 0;
+                _thermalSafetyCeilingReleased = false;
+
                 bool rpmOk = _samClient.TrySetFanTargetRpm(0);
-                _samClient.TrySetFanProfile(CurrentFanProfile());
-                if (rpmOk)
+                LastFanCommandFailed = !rpmOk;
+                if (!rpmOk)
                 {
                     _samModified = true;
+                    RecordFanOverrideState(true);
+                    return false;
                 }
-                return rpmOk;
+
+                _samClient.TrySetFanProfile(CurrentFanProfile());
+                _samModified = true;
+                RecordFanOverrideState(false);
+                return true;
+            }
+        }
+
+        /// <summary>
+        /// Checks live temperatures against thermal safety limits and temporarily releases the SAM
+        /// acoustic ceiling (CID 0x0C) if the device gets hot while a manual fan cap is active.
+        /// </summary>
+        public void UpdateThermalSafety(double peakTempCelsius, bool anyThrottling)
+        {
+            lock (_fanLock)
+            {
+                if (_disposed || !_keepAliveRpmActive || _activeTargetRpm == 0)
+                {
+                    _thermalSafetyCeilingReleased = false;
+                    return;
+                }
+
+                if (!_thermalSafetyCeilingReleased &&
+                    (peakTempCelsius >= ThermalSafetyReleaseCelsius || (anyThrottling && peakTempCelsius >= ThermalSafetyThrottleReleaseCelsius)))
+                {
+                    _thermalSafetyCeilingReleased = true;
+                    if (_samClient.IsDirectSamAvailable)
+                    {
+                        _samClient.TrySetFanTargetRpm(_activeTargetRpm, applyCeiling: false);
+                    }
+                }
+                else if (_thermalSafetyCeilingReleased &&
+                    peakTempCelsius > 0 &&
+                    peakTempCelsius <= ThermalSafetyReengageCelsius &&
+                    !anyThrottling)
+                {
+                    _thermalSafetyCeilingReleased = false;
+                    if (_samClient.IsDirectSamAvailable)
+                    {
+                        _samClient.TrySetFanTargetRpm(_activeTargetRpm, applyCeiling: true);
+                    }
+                }
             }
         }
 
@@ -380,7 +456,7 @@ namespace SurfaceToolbox.Core.Hardware
 
                 if (_keepAliveRpmActive && _activeTargetRpm > 0 && _samClient.IsDirectSamAvailable)
                 {
-                    _samClient.TrySetFanTargetRpm(_activeTargetRpm);
+                    _samClient.TrySetFanTargetRpm(_activeTargetRpm, applyCeiling: !_thermalSafetyCeilingReleased);
                 }
             }
         }
@@ -418,32 +494,57 @@ namespace SurfaceToolbox.Core.Hardware
                 _activeSchemeGuid = scheme;
             }
 
-            Guid stockOverlay = Guid.TryParse(_stockBackup.EffectiveOverlayGuid, out Guid parsedOverlay)
+            Guid fallbackOverlay = Guid.TryParse(_stockBackup.EffectiveOverlayGuid, out Guid parsedOverlay)
                 ? parsedOverlay
                 : NativePower.GUID_OVERLAY_BALANCED;
-            // Stock applies to both power sources. The source in use decides success; the other
-            // is best effort, since older Windows builds cannot reach it.
+            Guid stockAcOverlay = Guid.TryParse(_stockBackup.AcOverlayGuid, out Guid parsedAc) ? parsedAc : fallbackOverlay;
+            Guid stockDcOverlay = Guid.TryParse(_stockBackup.DcOverlayGuid, out Guid parsedDc) ? parsedDc : fallbackOverlay;
+
+            // Stock applies to both power sources using each source's own backed-up mode.
             PowerSource inUse = CurrentPowerSource;
             PowerSource other = inUse == PowerSource.PluggedIn ? PowerSource.Battery : PowerSource.PluggedIn;
-            uint overlayResult = SetOverlay(inUse, stockOverlay);
-            SetOverlay(other, stockOverlay);
+            Guid inUseOverlay = inUse == PowerSource.PluggedIn ? stockAcOverlay : stockDcOverlay;
+            Guid otherOverlay = other == PowerSource.PluggedIn ? stockAcOverlay : stockDcOverlay;
+            uint overlayResult = SetOverlay(inUse, inUseOverlay);
+            SetOverlay(other, otherOverlay);
 
-            // An explicit reset to stock replaces whatever was there before the session, so
-            // there is nothing left for the exit path to put back.
-            ClearSessionBaseline();
             LastOverlayFailed = overlayResult != NativePower.ERROR_SUCCESS;
+            LastPlanWriteFailed = false;
             LastFanCommandFailed = false;
 
+            bool samCleared = true;
             lock (_fanLock)
             {
                 _keepAliveRpmActive = false;
                 _activeTargetRpm = 0;
+                _thermalSafetyCeilingReleased = false;
+
                 if (_samClient.IsDirectSamAvailable)
                 {
-                    LastFanCommandFailed = !_samClient.TrySetFanTargetRpm(0);
-                    _samClient.TrySetFanProfile(2);
+                    samCleared = _samClient.TrySetFanTargetRpm(0);
+                    LastFanCommandFailed = !samCleared;
+                    if (samCleared)
+                    {
+                        _samClient.TrySetFanProfile(CurrentFanProfile());
+                        _samModified = false;
+                    }
+                    else
+                    {
+                        _samModified = true;
+                    }
                 }
-                _samModified = false;
+                else
+                {
+                    _samModified = false;
+                }
+            }
+
+            // An explicit reset to stock replaces whatever was there before the session. Only remove
+            // the baseline file once SAM is also clean; otherwise keep FanOverrideActive on disk.
+            ClearSessionBaseline();
+            if (!samCleared)
+            {
+                RecordFanOverrideState(true);
             }
 
             if (result == NativePower.ERROR_SUCCESS || overlayResult == NativePower.ERROR_SUCCESS)
@@ -458,8 +559,8 @@ namespace SurfaceToolbox.Core.Hardware
                     SurfaceOverlayDcIndex = targetOverlayDc,
                     ProcThrottleMaxAc = targetThrottleMaxAc,
                     ProcThrottleMaxDc = targetThrottleMaxDc,
-                    OverlaySchemeGuid = stockOverlay,
-                    SamFanProfile = 2
+                    OverlaySchemeGuid = inUseOverlay,
+                    SamFanProfile = CurrentFanProfile()
                 };
                 ProfileApplied?.Invoke(stockProfile, other);
                 ProfileApplied?.Invoke(stockProfile, inUse);
@@ -494,11 +595,13 @@ namespace SurfaceToolbox.Core.Hardware
                 bool shouldResetSam = _keepAliveRpmActive || _samModified;
                 _keepAliveRpmActive = false;
                 _activeTargetRpm = 0;
+                _thermalSafetyCeilingReleased = false;
                 _samModified = false;
 
+                bool samCleared = true;
                 if (shouldResetSam && _samClient.IsDirectSamAvailable)
                 {
-                    _samClient.TrySetFanTargetRpm(0);
+                    samCleared = _samClient.TrySetFanTargetRpm(0);
                     _samClient.TrySetFanProfile(CurrentFanProfile());
                 }
 
@@ -508,6 +611,17 @@ namespace SurfaceToolbox.Core.Hardware
                 if (_powerModified)
                 {
                     RestoreSessionBaseline();
+                }
+                else if (_sessionBaseline != null)
+                {
+                    ClearSessionBaseline();
+                }
+
+                // If clearing the SAM override failed on exit, leave a fan-override recovery marker
+                // on disk so the next launch clears it immediately on startup.
+                if (!samCleared)
+                {
+                    WriteJsonAtomic(_sessionBaselinePath, new SessionBaseline { FanOverrideActive = true });
                 }
 
                 _samClient.Dispose();
@@ -533,11 +647,35 @@ namespace SurfaceToolbox.Core.Hardware
                 if (loaded != null)
                 {
                     _sessionBaseline = loaded;
-                    _powerModified = true;
+                    bool hasPowerChanges =
+                        !string.IsNullOrEmpty(loaded.SchemeGuid) ||
+                        !string.IsNullOrEmpty(loaded.AcOverlayGuid) ||
+                        !string.IsNullOrEmpty(loaded.DcOverlayGuid) ||
+                        (loaded.PlanBaselines != null && loaded.PlanBaselines.Count > 0);
+                    _powerModified = hasPowerChanges;
 
-                    // That run may also have left a fan RPM override behind, so make this
-                    // run's exit return the fan to automatic control as well.
-                    _samModified = true;
+                    // Previous run ended uncleanly while a fan override (or power change) was active.
+                    // Clear any orphaned SAM floor/ceiling override immediately on startup rather than
+                    // leaving the fan capped until this run exits.
+                    bool samCleared = false;
+                    if (_samClient.IsDirectSamAvailable)
+                    {
+                        samCleared = _samClient.TrySetFanTargetRpm(0);
+                    }
+
+                    if (samCleared && !hasPowerChanges)
+                    {
+                        ClearSessionBaseline();
+                    }
+                    else
+                    {
+                        _samModified = !samCleared || hasPowerChanges;
+                        if (samCleared && loaded.FanOverrideActive)
+                        {
+                            loaded.FanOverrideActive = false;
+                            WriteJsonAtomic(_sessionBaselinePath, loaded);
+                        }
+                    }
                 }
             }
             catch
@@ -546,30 +684,70 @@ namespace SurfaceToolbox.Core.Hardware
             }
         }
 
-        // Records the settings a profile is about to overwrite, the first time each is touched.
+        private void RecordFanOverrideState(bool active)
+        {
+            if (active)
+            {
+                _sessionBaseline ??= new SessionBaseline();
+                if (!_sessionBaseline.FanOverrideActive)
+                {
+                    _sessionBaseline.FanOverrideActive = true;
+                    WriteJsonAtomic(_sessionBaselinePath, _sessionBaseline);
+                }
+                return;
+            }
+
+            if (_sessionBaseline == null)
+                return;
+
+            _sessionBaseline.FanOverrideActive = false;
+            if (!_powerModified)
+            {
+                ClearSessionBaseline();
+            }
+            else
+            {
+                WriteJsonAtomic(_sessionBaselinePath, _sessionBaseline);
+            }
+        }
+
+        // Records the settings a profile is about to overwrite, the first time each plan/source is touched.
         private void CaptureSessionBaseline(Guid scheme, PowerSource source)
         {
             bool changed = false;
+            _sessionBaseline ??= new SessionBaseline();
 
-            if (_sessionBaseline == null)
+            string schemeKey = scheme.ToString();
+            _sessionBaseline.PlanBaselines ??= new System.Collections.Generic.Dictionary<string, PlanBaseline>(StringComparer.OrdinalIgnoreCase);
+
+            if (!_sessionBaseline.PlanBaselines.ContainsKey(schemeKey))
             {
                 Guid overlaySubgroup = NativePower.GUID_SURFACE_OVERLAY_SUBGROUP;
                 Guid overlaySetting = NativePower.GUID_SURFACE_OVERLAY_SETTING;
                 Guid procSubgroup = NativePower.GUID_PROCESSOR_SUBGROUP;
                 Guid procThrottleMax = NativePower.GUID_PROCTHROTTLEMAX;
 
-                var baseline = new SessionBaseline { SchemeGuid = scheme.ToString() };
-
+                var plan = new PlanBaseline();
                 if (NativePower.PowerReadACValueIndex(IntPtr.Zero, ref scheme, ref overlaySubgroup, ref overlaySetting, out uint overlayAc) == NativePower.ERROR_SUCCESS)
-                    baseline.SurfaceOverlayAcIndex = overlayAc;
+                    plan.SurfaceOverlayAcIndex = overlayAc;
                 if (NativePower.PowerReadDCValueIndex(IntPtr.Zero, ref scheme, ref overlaySubgroup, ref overlaySetting, out uint overlayDc) == NativePower.ERROR_SUCCESS)
-                    baseline.SurfaceOverlayDcIndex = overlayDc;
+                    plan.SurfaceOverlayDcIndex = overlayDc;
                 if (NativePower.PowerReadACValueIndex(IntPtr.Zero, ref scheme, ref procSubgroup, ref procThrottleMax, out uint throttleAc) == NativePower.ERROR_SUCCESS)
-                    baseline.ProcThrottleMaxAc = throttleAc;
+                    plan.ProcThrottleMaxAc = throttleAc;
                 if (NativePower.PowerReadDCValueIndex(IntPtr.Zero, ref scheme, ref procSubgroup, ref procThrottleMax, out uint throttleDc) == NativePower.ERROR_SUCCESS)
-                    baseline.ProcThrottleMaxDc = throttleDc;
+                    plan.ProcThrottleMaxDc = throttleDc;
 
-                _sessionBaseline = baseline;
+                _sessionBaseline.PlanBaselines[schemeKey] = plan;
+
+                // Keep legacy flat fields populated for backwards compatibility.
+                if (string.IsNullOrEmpty(_sessionBaseline.SchemeGuid))
+                {
+                    _sessionBaseline.SchemeGuid = schemeKey;
+                    _sessionBaseline.SurfaceOverlayAcIndex = plan.SurfaceOverlayAcIndex;
+                    _sessionBaseline.SurfaceOverlayDcIndex = plan.SurfaceOverlayDcIndex;
+                    _sessionBaseline.ProcThrottleMaxAc = plan.ProcThrottleMaxAc;
+                    _sessionBaseline.ProcThrottleMaxDc = plan.ProcThrottleMaxDc;
+                }
                 changed = true;
             }
 
@@ -592,17 +770,12 @@ namespace SurfaceToolbox.Core.Hardware
 
             if (changed)
             {
-                try
-                {
-                    string json = JsonSerializer.Serialize(_sessionBaseline, new JsonSerializerOptions { WriteIndented = true });
-                    File.WriteAllText(_sessionBaselinePath, json);
-                }
-                catch { }
+                WriteJsonAtomic(_sessionBaselinePath, _sessionBaseline);
             }
         }
 
-        // Puts back the power-plan values and both sources' power modes as recorded before the
-        // app changed them.
+        // Puts back the power-plan values (for every touched plan) and both sources' power modes
+        // as recorded before the app changed them.
         private void RestoreSessionBaseline()
         {
             SessionBaseline? baseline = _sessionBaseline;
@@ -613,22 +786,43 @@ namespace SurfaceToolbox.Core.Hardware
             }
 
             RefreshActiveScheme();
-            Guid scheme = Guid.TryParse(baseline.SchemeGuid, out Guid parsedScheme) && parsedScheme != Guid.Empty
-                ? parsedScheme
-                : _activeSchemeGuid;
             Guid overlaySubgroup = NativePower.GUID_SURFACE_OVERLAY_SUBGROUP;
             Guid overlaySetting = NativePower.GUID_SURFACE_OVERLAY_SETTING;
             Guid procSubgroup = NativePower.GUID_PROCESSOR_SUBGROUP;
             Guid procThrottleMax = NativePower.GUID_PROCTHROTTLEMAX;
 
-            if (baseline.SurfaceOverlayAcIndex is uint overlayAc)
-                NativePower.PowerWriteACValueIndex(IntPtr.Zero, ref scheme, ref overlaySubgroup, ref overlaySetting, overlayAc);
-            if (baseline.SurfaceOverlayDcIndex is uint overlayDc)
-                NativePower.PowerWriteDCValueIndex(IntPtr.Zero, ref scheme, ref overlaySubgroup, ref overlaySetting, overlayDc);
-            if (baseline.ProcThrottleMaxAc is uint throttleAc)
-                NativePower.PowerWriteACValueIndex(IntPtr.Zero, ref scheme, ref procSubgroup, ref procThrottleMax, throttleAc);
-            if (baseline.ProcThrottleMaxDc is uint throttleDc)
-                NativePower.PowerWriteDCValueIndex(IntPtr.Zero, ref scheme, ref procSubgroup, ref procThrottleMax, throttleDc);
+            if (baseline.PlanBaselines != null && baseline.PlanBaselines.Count > 0)
+            {
+                foreach (var entry in baseline.PlanBaselines)
+                {
+                    if (!Guid.TryParse(entry.Key, out Guid planGuid) || planGuid == Guid.Empty)
+                        continue;
+
+                    PlanBaseline plan = entry.Value;
+                    if (plan.SurfaceOverlayAcIndex is uint overlayAc)
+                        NativePower.PowerWriteACValueIndex(IntPtr.Zero, ref planGuid, ref overlaySubgroup, ref overlaySetting, overlayAc);
+                    if (plan.SurfaceOverlayDcIndex is uint overlayDc)
+                        NativePower.PowerWriteDCValueIndex(IntPtr.Zero, ref planGuid, ref overlaySubgroup, ref overlaySetting, overlayDc);
+                    if (plan.ProcThrottleMaxAc is uint throttleAc)
+                        NativePower.PowerWriteACValueIndex(IntPtr.Zero, ref planGuid, ref procSubgroup, ref procThrottleMax, throttleAc);
+                    if (plan.ProcThrottleMaxDc is uint throttleDc)
+                        NativePower.PowerWriteDCValueIndex(IntPtr.Zero, ref planGuid, ref procSubgroup, ref procThrottleMax, throttleDc);
+                }
+            }
+            else
+            {
+                Guid scheme = Guid.TryParse(baseline.SchemeGuid, out Guid parsedScheme) && parsedScheme != Guid.Empty
+                    ? parsedScheme
+                    : _activeSchemeGuid;
+                if (baseline.SurfaceOverlayAcIndex is uint overlayAc)
+                    NativePower.PowerWriteACValueIndex(IntPtr.Zero, ref scheme, ref overlaySubgroup, ref overlaySetting, overlayAc);
+                if (baseline.SurfaceOverlayDcIndex is uint overlayDc)
+                    NativePower.PowerWriteDCValueIndex(IntPtr.Zero, ref scheme, ref overlaySubgroup, ref overlaySetting, overlayDc);
+                if (baseline.ProcThrottleMaxAc is uint throttleAc)
+                    NativePower.PowerWriteACValueIndex(IntPtr.Zero, ref scheme, ref procSubgroup, ref procThrottleMax, throttleAc);
+                if (baseline.ProcThrottleMaxDc is uint throttleDc)
+                    NativePower.PowerWriteDCValueIndex(IntPtr.Zero, ref scheme, ref procSubgroup, ref procThrottleMax, throttleDc);
+            }
 
             // Re-activate the scheme that is active now so the values take effect, without
             // switching the user back to a different plan.
@@ -645,6 +839,21 @@ namespace SurfaceToolbox.Core.Hardware
             }
 
             ClearSessionBaseline();
+        }
+
+        private static void WriteJsonAtomic<T>(string path, T value)
+        {
+            string tempPath = path + ".tmp";
+            try
+            {
+                string json = JsonSerializer.Serialize(value, new JsonSerializerOptions { WriteIndented = true });
+                File.WriteAllText(tempPath, json);
+                File.Move(tempPath, path, overwrite: true);
+            }
+            catch
+            {
+                try { File.Delete(tempPath); } catch { }
+            }
         }
 
         private void ClearSessionBaseline()

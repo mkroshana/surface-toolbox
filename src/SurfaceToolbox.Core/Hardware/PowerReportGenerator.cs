@@ -59,15 +59,20 @@ namespace SurfaceToolbox.Core.Hardware
                     return result;
                 }
 
-                string output = process.StandardOutput.ReadToEnd() + process.StandardError.ReadToEnd();
+                // Read both streams concurrently before WaitForExit so pipe buffers cannot deadlock
+                // and the timeout actually bounds a hung powercfg process.
+                var stdoutTask = process.StandardOutput.ReadToEndAsync();
+                var stderrTask = process.StandardError.ReadToEndAsync();
                 if (!process.WaitForExit(TimeoutMs))
                 {
-                    try { process.Kill(); } catch { }
+                    try { process.Kill(entireProcessTree: true); } catch { }
                     result.Output = "powercfg did not finish in time.";
                     return result;
                 }
 
-                result.Output = output.Trim();
+                string stdout = stdoutTask.Wait(2000) ? stdoutTask.Result : string.Empty;
+                string stderr = stderrTask.Wait(2000) ? stderrTask.Result : string.Empty;
+                result.Output = (stdout + stderr).Trim();
                 result.Succeeded = process.ExitCode == 0 && File.Exists(outputPath);
             }
             catch (Exception ex)

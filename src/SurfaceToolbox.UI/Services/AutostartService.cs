@@ -55,7 +55,9 @@ namespace SurfaceToolbox.UI.Services
         public bool Enable(string executablePath, out string error)
         {
             error = string.Empty;
-            string definitionPath = Path.Combine(Path.GetTempPath(), $"surfacetoolbox-autostart-{Environment.ProcessId}.xml");
+            string definitionPath = Path.Combine(
+                SurfaceToolbox.Core.AppDataFolder.Path,
+                $"autostart-{Guid.NewGuid():N}.xml");
             try
             {
                 // Task Scheduler reads the definition as UTF-16, matching the declaration it carries.
@@ -157,23 +159,38 @@ namespace SurfaceToolbox.UI.Services
 
         private static (int ExitCode, string Output) RunSchtasks(string arguments)
         {
-            var start = new ProcessStartInfo
+            try
             {
-                FileName = Path.Combine(Environment.SystemDirectory, "schtasks.exe"),
-                Arguments = arguments,
-                UseShellExecute = false,
-                CreateNoWindow = true,
-                RedirectStandardOutput = true,
-                RedirectStandardError = true
-            };
+                var start = new ProcessStartInfo
+                {
+                    FileName = Path.Combine(Environment.SystemDirectory, "schtasks.exe"),
+                    Arguments = arguments,
+                    UseShellExecute = false,
+                    CreateNoWindow = true,
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true
+                };
 
-            using Process? process = Process.Start(start);
-            if (process == null)
-                return (-1, "schtasks could not be started.");
+                using Process? process = Process.Start(start);
+                if (process == null)
+                    return (-1, "schtasks could not be started.");
 
-            string output = process.StandardOutput.ReadToEnd() + process.StandardError.ReadToEnd();
-            process.WaitForExit(30000);
-            return (process.ExitCode, output);
+                var stdoutTask = process.StandardOutput.ReadToEndAsync();
+                var stderrTask = process.StandardError.ReadToEndAsync();
+                if (!process.WaitForExit(30000))
+                {
+                    try { process.Kill(entireProcessTree: true); } catch { }
+                    return (-1, "schtasks did not finish in time.");
+                }
+
+                string stdout = stdoutTask.Wait(2000) ? stdoutTask.Result : string.Empty;
+                string stderr = stderrTask.Wait(2000) ? stderrTask.Result : string.Empty;
+                return (process.ExitCode, stdout + stderr);
+            }
+            catch (Exception ex)
+            {
+                return (-1, ex.Message);
+            }
         }
     }
 }

@@ -22,6 +22,10 @@ namespace SurfaceToolbox.UI.Tray
         private readonly Window _mainWindow;
         private readonly PropertyChangedEventHandler _viewModelPropertyChangedHandler;
         private ContextMenuStrip? _contextMenu;
+        private ToolStripMenuItem? _quietItem;
+        private ToolStripMenuItem? _balancedItem;
+        private ToolStripMenuItem? _betterItem;
+        private ToolStripMenuItem? _bestItem;
         private Font? _headerFont;
         private Icon? _generatedIcon;
 
@@ -50,11 +54,13 @@ namespace SurfaceToolbox.UI.Tray
                     e.PropertyName == nameof(MainViewModel.ActiveProfile))
                 {
                     UpdateTooltip();
+                    UpdateActiveProfileCheckmarks();
                 }
             };
             _viewModel.PropertyChanged += _viewModelPropertyChangedHandler;
 
             UpdateTooltip();
+            UpdateActiveProfileCheckmarks();
         }
 
         private void BuildContextMenu()
@@ -68,15 +74,15 @@ namespace SurfaceToolbox.UI.Tray
             menu.Items.Add(new ToolStripSeparator());
 
             // Power modes only, for the power source in use; none of these changes a fan speed the user has set.
-            var quietItem = new ToolStripMenuItem("Power Mode: Quiet", null, (s, e) => _viewModel.SetProfile(CoolingProfileType.Quiet));
-            var balancedItem = new ToolStripMenuItem("Power Mode: Balanced", null, (s, e) => _viewModel.SetProfile(CoolingProfileType.Balanced));
-            var betterItem = new ToolStripMenuItem("Power Mode: Better Performance", null, (s, e) => _viewModel.SetProfile(CoolingProfileType.BetterPerformance));
-            var bestItem = new ToolStripMenuItem("Power Mode: Best Performance", null, (s, e) => _viewModel.SetProfile(CoolingProfileType.BestPerformance));
+            _quietItem = new ToolStripMenuItem("Power Mode: Quiet", null, (s, e) => _viewModel.SetProfile(CoolingProfileType.Quiet));
+            _balancedItem = new ToolStripMenuItem("Power Mode: Balanced", null, (s, e) => _viewModel.SetProfile(CoolingProfileType.Balanced));
+            _betterItem = new ToolStripMenuItem("Power Mode: Better Performance", null, (s, e) => _viewModel.SetProfile(CoolingProfileType.BetterPerformance));
+            _bestItem = new ToolStripMenuItem("Power Mode: Best Performance", null, (s, e) => _viewModel.SetProfile(CoolingProfileType.BestPerformance));
 
-            menu.Items.Add(quietItem);
-            menu.Items.Add(balancedItem);
-            menu.Items.Add(betterItem);
-            menu.Items.Add(bestItem);
+            menu.Items.Add(_quietItem);
+            menu.Items.Add(_balancedItem);
+            menu.Items.Add(_betterItem);
+            menu.Items.Add(_bestItem);
 
             menu.Items.Add(new ToolStripSeparator());
 
@@ -141,14 +147,28 @@ namespace SurfaceToolbox.UI.Tray
             Application.Current.Shutdown();
         }
 
+        private void UpdateActiveProfileCheckmarks()
+        {
+            try
+            {
+                var type = _viewModel.ActiveProfile.Type;
+                if (_quietItem != null) _quietItem.Checked = type == CoolingProfileType.Quiet;
+                if (_balancedItem != null) _balancedItem.Checked = type == CoolingProfileType.Balanced || type == CoolingProfileType.StockReset;
+                if (_betterItem != null) _betterItem.Checked = type == CoolingProfileType.BetterPerformance;
+                if (_bestItem != null) _bestItem.Checked = type == CoolingProfileType.BestPerformance;
+            }
+            catch { }
+        }
+
         private static Icon LoadTrayIcon()
         {
+            var iconSize = SystemInformation.SmallIconSize;
             try
             {
                 using var stream = Application.GetResourceStream(new Uri("pack://application:,,,/Assets/app.ico"))?.Stream;
                 if (stream != null)
                 {
-                    return new Icon(stream);
+                    return new Icon(stream, iconSize);
                 }
             }
             catch { }
@@ -158,7 +178,7 @@ namespace SurfaceToolbox.UI.Tray
                 string icoPath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "Assets", "app.ico");
                 if (File.Exists(icoPath))
                 {
-                    return new Icon(icoPath, 32, 32);
+                    return new Icon(icoPath, iconSize);
                 }
 
                 var procPath = Environment.ProcessPath;

@@ -32,7 +32,11 @@ namespace SurfaceToolbox.UI.ViewModels
             set
             {
                 if (value && !_isSelected)
+                {
+                    _isSelected = true;
+                    PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(IsSelected)));
                     _select(Hz);
+                }
             }
         }
 

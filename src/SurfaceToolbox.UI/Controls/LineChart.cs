@@ -98,7 +98,8 @@ namespace SurfaceToolbox.UI.Controls
             double pixelsPerDip = VisualTreeHelper.GetDpi(this).PixelsPerDip;
             var typeface = new Typeface("Segoe UI");
 
-            IReadOnlyList<double>? values = Values;
+            IReadOnlyList<double>? rawValues = Values;
+            var values = rawValues?.Where(double.IsFinite).ToList();
             if (values == null || values.Count == 0)
             {
                 var empty = new FormattedText("No readings yet", CultureInfo.CurrentUICulture, FlowDirection.LeftToRight, typeface, 11, LabelBrush, pixelsPerDip);

@@ -11,16 +11,26 @@ namespace SurfaceToolbox.UI
 {
     public partial class App : Application
     {
-        private const string MutexName = "Local\\SurfaceToolbox_SingleInstanceMutex";
+        private const string MutexName = "Global\\SurfaceToolbox_SingleInstanceMutex";
         private Mutex? _singleInstanceMutex;
         private bool _ownsMutex;
         private TrayIconManager? _trayManager;
         private MainWindow? _mainWindow;
         private MainViewModel? _viewModel;
+        private int _hardwareCleanedUp;
 
         protected override void OnStartup(StartupEventArgs e)
         {
             base.OnStartup(e);
+
+            DispatcherUnhandledException += (_, args) =>
+            {
+                CleanupHardwareBestEffort();
+            };
+            AppDomain.CurrentDomain.UnhandledException += (_, _) =>
+            {
+                CleanupHardwareBestEffort();
+            };
 
             bool isInitialInstance;
             try
@@ -74,6 +84,7 @@ namespace SurfaceToolbox.UI
             {
                 DataContext = _viewModel
             };
+            _mainWindow.EndSessionCleanup = CleanupHardwareBestEffort;
 
             _trayManager = new TrayIconManager(_viewModel, _mainWindow);
 
@@ -99,16 +110,28 @@ namespace SurfaceToolbox.UI
 
         protected override void OnSessionEnding(SessionEndingCancelEventArgs e)
         {
+            // Do not call Shutdown() here: WPF shuts down automatically unless another app cancels
+            // the logoff/shutdown, and MainWindow's WM_ENDSESSION handler performs synchronous
+            // hardware cleanup once Windows confirms the session is actually ending.
             _mainWindow?.PrepareForExplicitExit();
             base.OnSessionEnding(e);
-            Shutdown();
+        }
+
+        private void CleanupHardwareBestEffort()
+        {
+            if (Interlocked.Exchange(ref _hardwareCleanedUp, 1) != 0)
+                return;
+
+            // Dispose the view model first so SAM fan overrides and power settings are restored
+            // before touching WinForms tray handles (especially from non-UI unhandled exceptions).
+            try { _mainWindow?.PrepareForExplicitExit(); } catch { }
+            try { _viewModel?.Dispose(); } catch { }
+            try { _trayManager?.Dispose(); } catch { }
         }
 
         protected override void OnExit(ExitEventArgs e)
         {
-            _mainWindow?.PrepareForExplicitExit();
-            _trayManager?.Dispose();
-            _viewModel?.Dispose();
+            CleanupHardwareBestEffort();
 
             if (_singleInstanceMutex != null)
             {
