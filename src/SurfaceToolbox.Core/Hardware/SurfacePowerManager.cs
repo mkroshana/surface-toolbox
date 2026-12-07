@@ -15,8 +15,9 @@ namespace SurfaceToolbox.Core.Hardware
         // Worst case from a stopped or full-speed fan: ~4.5 s firmware start delay plus ramp/descent.
         private const long FanTargetSettleMs = 35000;
 
-        // Thermal guardrail: if a manual acoustic ceiling (CID 0x0C) is holding the fan down while
-        // temperatures climb near thermal throttling, release the ceiling until the device cools.
+        // Thermal guardrail: if a manual acoustic ceiling (CID 0x0C, or 0x15 in sones) is holding the
+        // fans down while temperatures climb near thermal throttling, release the ceiling until the
+        // device cools.
         private const double ThermalSafetyReleaseCelsius = 85.0;
         private const double ThermalSafetyThrottleReleaseCelsius = 82.0;
         private const double ThermalSafetyReengageCelsius = 78.0;
@@ -33,7 +34,9 @@ namespace SurfaceToolbox.Core.Hardware
         private volatile byte _activeSamFanProfile = 2;
         private volatile bool _keepAliveRpmActive;
         private volatile bool _thermalSafetyCeilingReleased;
+        private bool _hasSurfaceOverlaySetting = true;
         private bool _samModified;
+        private bool _pendingRecoveryCeilingClear;
         private bool _powerModified;
         private bool _disposed;
 
@@ -41,11 +44,31 @@ namespace SurfaceToolbox.Core.Hardware
         public event Action<CoolingProfile, PowerSource>? ProfileApplied;
 
         public SurfacePowerManager()
+            : this(new SurfaceSamClient())
         {
-            _samClient = new SurfaceSamClient();
+        }
 
-            // Carries over the data folder from when the app was called Surface Fan Control.
-            string appDir = AppDataFolder.Path;
+        /// <summary>
+        /// Uses the given SAM client, which this manager then owns and disposes, and keeps its
+        /// files (stock backup, session baseline) in <paramref name="appDataDir"/>, or in the app's
+        /// data folder when that is null.
+        /// </summary>
+        public SurfacePowerManager(SurfaceSamClient samClient, string? appDataDir = null)
+        {
+            _samClient = samClient ?? throw new ArgumentNullException(nameof(samClient));
+
+            string appDir;
+            if (string.IsNullOrWhiteSpace(appDataDir))
+            {
+                // Carries over the data folder from when the app was called Surface Fan Control.
+                appDir = AppDataFolder.Path;
+            }
+            else
+            {
+                appDir = appDataDir;
+                Directory.CreateDirectory(appDir);
+            }
+
             _backupFilePath = Path.Combine(appDir, "stock_settings_backup.json");
             _sessionBaselinePath = Path.Combine(appDir, "session_baseline.json");
 
@@ -60,6 +83,18 @@ namespace SurfaceToolbox.Core.Hardware
         public ushort ActiveTargetRpm => _activeTargetRpm;
 
         public bool IsDirectSamAvailable => _samClient.IsDirectSamAvailable;
+
+        /// <summary>The fans this device has and how they can be driven, probed from the hardware on first use.</summary>
+        public SamFanCapabilities FanCapabilities => _samClient.GetFanCapabilities();
+
+        /// <summary>Last probed fan capabilities without triggering a synchronous hardware probe.</summary>
+        public SamFanCapabilities CachedFanCapabilities => _samClient.CachedFanCapabilities;
+
+        /// <summary>True when the SAM can be reached and has at least one fan the app can drive.</summary>
+        public bool CanControlFan => _samClient.IsDirectSamAvailable && FanCapabilities.CanControl;
+
+        /// <summary>Cached check of whether the SAM can be reached and has a controllable fan.</summary>
+        public bool CachedCanControlFan => _samClient.IsDirectSamAvailable && CachedFanCapabilities.CanControl;
 
         /// <summary>
         /// True when the most recent profile apply or stock restore could not switch the
@@ -80,17 +115,28 @@ namespace SurfaceToolbox.Core.Hardware
         public bool IsThermalSafetyActive => _thermalSafetyCeilingReleased;
 
         /// <summary>
-        /// Compares the measured fan speed with the RPM last requested from the SAM. The SAM accepts
+        /// Compares fan 1's measured speed with the RPM last requested from the SAM. The SAM accepts
         /// an RPM command even when its own thermal control then ignores it, so the command's result
         /// alone does not show whether the fan is following the request.
         /// </summary>
-        public FanTargetState EvaluateFanTarget(int measuredRpm)
+        public FanTargetState EvaluateFanTarget(int measuredRpm) => EvaluateFanTarget(measuredRpm, 1);
+
+        /// <summary>
+        /// Compares one fan's measured speed with the RPM last requested. Where the fan's acoustic
+        /// ceiling had to be rounded up above the target (a sones ceiling is whole sones), the fan
+        /// may settle anywhere up to that ceiling, so the upper tolerance grows by the difference.
+        /// </summary>
+        public FanTargetState EvaluateFanTarget(int measuredRpm, byte fanInstance)
         {
             int target = _activeTargetRpm;
             if (target <= 0)
                 return FanTargetState.Auto;
 
-            if (Math.Abs(measuredRpm - target) <= FanTargetToleranceRpm)
+            int slack = _samClient.TryGetActiveCeilingRpm(fanInstance, out int ceilingRpm) && ceilingRpm > target
+                ? ceilingRpm - target
+                : 0;
+
+            if (measuredRpm >= target - FanTargetToleranceRpm && measuredRpm <= target + FanTargetToleranceRpm + slack)
                 return FanTargetState.Applied;
 
             if (Environment.TickCount64 - Interlocked.Read(ref _targetSetTickMs) < FanTargetSettleMs)
@@ -136,6 +182,7 @@ namespace SurfaceToolbox.Core.Hardware
         public void Initialize()
         {
             RefreshActiveScheme();
+            _hasSurfaceOverlaySetting = ProbeSurfaceOverlaySetting();
 
             if (File.Exists(_backupFilePath))
             {
@@ -178,6 +225,16 @@ namespace SurfaceToolbox.Core.Hardware
                 // Fallback to standard Balanced scheme GUID
                 _activeSchemeGuid = new Guid("381b4222-f694-41f0-9685-ff5bb260df2e");
             }
+        }
+
+        // Not every Surface has the legacy Surface overlay power setting; where it is missing,
+        // writing it can only fail, so it is left out rather than reported as a failed write.
+        private bool ProbeSurfaceOverlaySetting()
+        {
+            Guid scheme = _activeSchemeGuid;
+            Guid overlaySubgroup = NativePower.GUID_SURFACE_OVERLAY_SUBGROUP;
+            Guid overlaySetting = NativePower.GUID_SURFACE_OVERLAY_SETTING;
+            return NativePower.PowerReadACValueIndex(IntPtr.Zero, ref scheme, ref overlaySubgroup, ref overlaySetting, out _) == NativePower.ERROR_SUCCESS;
         }
 
         public void CaptureCurrentAsStockBackup()
@@ -266,19 +323,22 @@ namespace SurfaceToolbox.Core.Hardware
             Guid procThrottleMax = NativePower.GUID_PROCTHROTTLEMAX;
             bool isSourceInUse = source == CurrentPowerSource;
 
-            // 1. Write the legacy Surface overlay value and processor max throttle for this source
+            // 1. Write the legacy Surface overlay value (where the device has that setting) and
+            //    processor max throttle for this source
             CaptureSessionBaseline(scheme, source);
             _powerModified = true;
-            uint writeOverlayResult;
+            uint writeOverlayResult = NativePower.ERROR_SUCCESS;
             uint writeThrottleResult;
             if (source == PowerSource.PluggedIn)
             {
-                writeOverlayResult = NativePower.PowerWriteACValueIndex(IntPtr.Zero, ref scheme, ref overlaySubgroup, ref overlaySetting, profile.SurfaceOverlayAcIndex);
+                if (_hasSurfaceOverlaySetting)
+                    writeOverlayResult = NativePower.PowerWriteACValueIndex(IntPtr.Zero, ref scheme, ref overlaySubgroup, ref overlaySetting, profile.SurfaceOverlayAcIndex);
                 writeThrottleResult = NativePower.PowerWriteACValueIndex(IntPtr.Zero, ref scheme, ref procSubgroup, ref procThrottleMax, profile.ProcThrottleMaxAc);
             }
             else
             {
-                writeOverlayResult = NativePower.PowerWriteDCValueIndex(IntPtr.Zero, ref scheme, ref overlaySubgroup, ref overlaySetting, profile.SurfaceOverlayDcIndex);
+                if (_hasSurfaceOverlaySetting)
+                    writeOverlayResult = NativePower.PowerWriteDCValueIndex(IntPtr.Zero, ref scheme, ref overlaySubgroup, ref overlaySetting, profile.SurfaceOverlayDcIndex);
                 writeThrottleResult = NativePower.PowerWriteDCValueIndex(IntPtr.Zero, ref scheme, ref procSubgroup, ref procThrottleMax, profile.ProcThrottleMaxDc);
             }
             LastPlanWriteFailed = writeOverlayResult != NativePower.ERROR_SUCCESS || writeThrottleResult != NativePower.ERROR_SUCCESS;
@@ -301,9 +361,9 @@ namespace SurfaceToolbox.Core.Hardware
                 if (isSourceInUse)
                 {
                     _activeSamFanProfile = profile.SamFanProfile;
-                    if (_samClient.IsDirectSamAvailable)
+                    if (_samClient.IsDirectSamAvailable && FanCapabilities.FanCount > 0)
                     {
-                        profileSet = _samClient.TrySetFanProfile(profile.SamFanProfile);
+                        profileSet = _samClient.TrySetAllFansProfile(profile.SamFanProfile);
                         if (profileSet)
                         {
                             _samModified = true;
@@ -322,28 +382,46 @@ namespace SurfaceToolbox.Core.Hardware
         }
 
         /// <summary>
-        /// Asks the SAM for a fixed fan speed; 0 returns the fan to automatic control. This is a
-        /// fan-only setting: the power mode and power-plan values are not touched.
+        /// Asks the SAM for a fixed speed on every fan; 0 returns the fans to automatic control.
+        /// This is a fan-only setting: the power mode and power-plan values are not touched.
         /// </summary>
         public bool SetManualFanRpm(ushort targetRpm)
         {
-            ushort effectiveRpm = targetRpm == 0
-                ? (ushort)0
-                : Math.Clamp(targetRpm, SurfaceSamClient.MinManualFanRpm, SurfaceSamClient.MaxManualFanRpm);
-
             lock (_fanLock)
             {
                 if (_disposed)
                     return false;
 
                 LastFanCommandFailed = false;
-                if (!_samClient.IsDirectSamAvailable)
+                if (!CanControlFan)
                     return false;
 
-                bool rpmSet = _samClient.TrySetFanTargetRpm(effectiveRpm, applyCeiling: true);
+                SamFanCapabilities caps = FanCapabilities;
+                ushort effectiveRpm = targetRpm == 0
+                    ? (ushort)0
+                    : Math.Clamp(targetRpm, caps.MinManualRpm, caps.MaxManualRpm);
+
+                bool hadTarget = _activeTargetRpm > 0;
+                bool rpmSet = _samClient.TrySetAllFansTargetRpm(effectiveRpm, applyCeiling: true);
                 LastFanCommandFailed = !rpmSet;
                 if (!rpmSet)
+                {
+                    // A failed non-zero set on a new target can still leave the floor command on the EC
+                    // if the ceiling failed afterwards, so mark SAM modified for exit cleanup. With
+                    // several fans, also roll all fans back to automatic immediately.
+                    if (effectiveRpm > 0 && !hadTarget)
+                    {
+                        bool rolledBack = caps.FanCount > 1 && _samClient.TrySetAllFansTargetRpm(0);
+                        if (!rolledBack)
+                        {
+                            _samModified = true;
+                            if (caps.FanCount > 1)
+                                RecordFanOverrideState(true);
+                        }
+                    }
+
                     return false; // Any earlier target and its keep-alive stay as they were.
+                }
 
                 _samModified = true;
                 if (effectiveRpm > 0)
@@ -366,13 +444,17 @@ namespace SurfaceToolbox.Core.Hardware
             }
         }
 
-        // The fan profile SMF currently wants for the active power mode (2 = Balanced, 3 = Better,
-        // 4 = Best). Read live so a power mode changed outside the app is respected; falls back
-        // to the profile of the last power mode the app applied.
+        // The fan profile SMF currently wants for the active power mode (on the Surface Pro 9,
+        // 2 = Balanced, 3 = Better, 4 = Best; other models use more of the 1..6 range). Read live so
+        // a power mode changed outside the app is respected; falls back to the profile of the last
+        // power mode the app applied.
         private byte CurrentFanProfile()
         {
-            if (_samClient.TryReadSmfFanProfile(out int smfProfile) && smfProfile >= 2 && smfProfile <= 4)
+            if (_samClient.TryReadSmfFanProfile(out int smfProfile) &&
+                smfProfile >= SurfaceSamClient.MinFanProfile && smfProfile <= SurfaceSamClient.MaxFanProfile)
+            {
                 return (byte)smfProfile;
+            }
 
             return _activeSamFanProfile;
         }
@@ -394,7 +476,9 @@ namespace SurfaceToolbox.Core.Hardware
                 _activeTargetRpm = 0;
                 _thermalSafetyCeilingReleased = false;
 
-                bool rpmOk = _samClient.TrySetFanTargetRpm(0);
+                bool rpmOk = _pendingRecoveryCeilingClear
+                    ? _samClient.TryClearAllFansForRecovery()
+                    : _samClient.TrySetAllFansTargetRpm(0);
                 LastFanCommandFailed = !rpmOk;
                 if (!rpmOk)
                 {
@@ -403,7 +487,8 @@ namespace SurfaceToolbox.Core.Hardware
                     return false;
                 }
 
-                _samClient.TrySetFanProfile(CurrentFanProfile());
+                _pendingRecoveryCeilingClear = false;
+                _samClient.TrySetAllFansProfile(CurrentFanProfile());
                 _samModified = true;
                 RecordFanOverrideState(false);
                 return true;
@@ -412,7 +497,8 @@ namespace SurfaceToolbox.Core.Hardware
 
         /// <summary>
         /// Checks live temperatures against thermal safety limits and temporarily releases the SAM
-        /// acoustic ceiling (CID 0x0C) if the device gets hot while a manual fan cap is active.
+        /// acoustic ceiling (CID 0x0C, or 0x15 in sones) on every fan if the device gets hot while
+        /// a manual fan cap is active.
         /// </summary>
         public void UpdateThermalSafety(double peakTempCelsius, bool anyThrottling)
         {
@@ -430,7 +516,7 @@ namespace SurfaceToolbox.Core.Hardware
                     _thermalSafetyCeilingReleased = true;
                     if (_samClient.IsDirectSamAvailable)
                     {
-                        _samClient.TrySetFanTargetRpm(_activeTargetRpm, applyCeiling: false);
+                        _samClient.TrySetAllFansTargetRpm(_activeTargetRpm, applyCeiling: false);
                     }
                 }
                 else if (_thermalSafetyCeilingReleased &&
@@ -441,7 +527,7 @@ namespace SurfaceToolbox.Core.Hardware
                     _thermalSafetyCeilingReleased = false;
                     if (_samClient.IsDirectSamAvailable)
                     {
-                        _samClient.TrySetFanTargetRpm(_activeTargetRpm, applyCeiling: true);
+                        _samClient.TrySetAllFansTargetRpm(_activeTargetRpm, applyCeiling: true);
                     }
                 }
             }
@@ -456,7 +542,7 @@ namespace SurfaceToolbox.Core.Hardware
 
                 if (_keepAliveRpmActive && _activeTargetRpm > 0 && _samClient.IsDirectSamAvailable)
                 {
-                    _samClient.TrySetFanTargetRpm(_activeTargetRpm, applyCeiling: !_thermalSafetyCeilingReleased);
+                    _samClient.TrySetAllFansTargetRpm(_activeTargetRpm, applyCeiling: !_thermalSafetyCeilingReleased);
                 }
             }
         }
@@ -481,8 +567,11 @@ namespace SurfaceToolbox.Core.Hardware
             uint targetThrottleMinAc = _stockBackup.ProcThrottleMinAc <= 100 ? _stockBackup.ProcThrottleMinAc : 5;
             uint targetThrottleMinDc = _stockBackup.ProcThrottleMinDc <= 100 ? _stockBackup.ProcThrottleMinDc : 1;
 
-            NativePower.PowerWriteACValueIndex(IntPtr.Zero, ref scheme, ref overlaySubgroup, ref overlaySetting, targetOverlayAc);
-            NativePower.PowerWriteDCValueIndex(IntPtr.Zero, ref scheme, ref overlaySubgroup, ref overlaySetting, targetOverlayDc);
+            if (_hasSurfaceOverlaySetting)
+            {
+                NativePower.PowerWriteACValueIndex(IntPtr.Zero, ref scheme, ref overlaySubgroup, ref overlaySetting, targetOverlayAc);
+                NativePower.PowerWriteDCValueIndex(IntPtr.Zero, ref scheme, ref overlaySubgroup, ref overlaySetting, targetOverlayDc);
+            }
             NativePower.PowerWriteACValueIndex(IntPtr.Zero, ref scheme, ref procSubgroup, ref procThrottleMax, targetThrottleMaxAc);
             NativePower.PowerWriteDCValueIndex(IntPtr.Zero, ref scheme, ref procSubgroup, ref procThrottleMax, targetThrottleMaxDc);
             NativePower.PowerWriteACValueIndex(IntPtr.Zero, ref scheme, ref procSubgroup, ref procThrottleMin, targetThrottleMinAc);
@@ -521,11 +610,14 @@ namespace SurfaceToolbox.Core.Hardware
 
                 if (_samClient.IsDirectSamAvailable)
                 {
-                    samCleared = _samClient.TrySetFanTargetRpm(0);
+                    samCleared = _pendingRecoveryCeilingClear
+                        ? _samClient.TryClearAllFansForRecovery()
+                        : _samClient.TrySetAllFansTargetRpm(0);
                     LastFanCommandFailed = !samCleared;
                     if (samCleared)
                     {
-                        _samClient.TrySetFanProfile(CurrentFanProfile());
+                        _pendingRecoveryCeilingClear = false;
+                        _samClient.TrySetAllFansProfile(CurrentFanProfile());
                         _samModified = false;
                     }
                     else
@@ -592,17 +684,21 @@ namespace SurfaceToolbox.Core.Hardware
                 if (_disposed) return;
                 _disposed = true;
 
-                bool shouldResetSam = _keepAliveRpmActive || _samModified;
+                bool requireRecoveryCeilingClear = _pendingRecoveryCeilingClear;
+                bool shouldResetSam = _keepAliveRpmActive || _samModified || requireRecoveryCeilingClear;
                 _keepAliveRpmActive = false;
                 _activeTargetRpm = 0;
                 _thermalSafetyCeilingReleased = false;
                 _samModified = false;
+                _pendingRecoveryCeilingClear = false;
 
                 bool samCleared = true;
                 if (shouldResetSam && _samClient.IsDirectSamAvailable)
                 {
-                    samCleared = _samClient.TrySetFanTargetRpm(0);
-                    _samClient.TrySetFanProfile(CurrentFanProfile());
+                    samCleared = requireRecoveryCeilingClear
+                        ? _samClient.TryClearAllFansForRecovery()
+                        : _samClient.TrySetAllFansTargetRpm(0);
+                    _samClient.TrySetAllFansProfile(CurrentFanProfile());
                 }
 
                 // A profile also changed the power plan and power mode (e.g. Quiet's 99% processor
@@ -656,19 +752,23 @@ namespace SurfaceToolbox.Core.Hardware
 
                     // Previous run ended uncleanly while a fan override (or power change) was active.
                     // Clear any orphaned SAM floor/ceiling override immediately on startup rather than
-                    // leaving the fan capped until this run exits.
+                    // leaving the fan capped until this run exits. Only treat the SAM as clean when the
+                    // clear succeeded AND the capability probe was confirmed (not Inconclusive).
                     bool samCleared = false;
                     if (_samClient.IsDirectSamAvailable)
                     {
-                        samCleared = _samClient.TrySetFanTargetRpm(0);
+                        samCleared = _samClient.TryClearAllFansForRecovery() &&
+                                     _samClient.CachedFanCapabilities.ProbeState == CapabilityProbeState.Confirmed;
                     }
 
                     if (samCleared && !hasPowerChanges)
                     {
+                        _pendingRecoveryCeilingClear = false;
                         ClearSessionBaseline();
                     }
                     else
                     {
+                        _pendingRecoveryCeilingClear = !samCleared;
                         _samModified = !samCleared || hasPowerChanges;
                         if (samCleared && loaded.FanOverrideActive)
                         {

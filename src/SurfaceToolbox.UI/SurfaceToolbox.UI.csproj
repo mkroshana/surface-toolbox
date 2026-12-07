@@ -12,6 +12,7 @@
     <LangVersion>latest</LangVersion>
     <ImplicitUsings>enable</ImplicitUsings>
     <ApplicationManifest>app.manifest</ApplicationManifest>
+    <!-- AnyCPU IL plus the building SDK's native apphost: an x64 SDK gives an x64 SurfaceToolbox.exe, an ARM64 SDK a native ARM64 one, both at the same standard output path, so build.ps1 -Run and the test scripts find it either way. -->
     <Platforms>x64;AnyCPU</Platforms>
     <ApplicationIcon>Assets\app.ico</ApplicationIcon>
   </PropertyGroup>

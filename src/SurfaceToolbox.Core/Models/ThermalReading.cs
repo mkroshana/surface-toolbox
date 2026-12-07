@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.ComponentModel;
+using System.Linq;
 using System.Runtime.CompilerServices;
 
 namespace SurfaceToolbox.Core.Models
@@ -71,6 +72,21 @@ namespace SurfaceToolbox.Core.Models
         NotApplied
     }
 
+    /// <summary>One fan's speed in a snapshot, and how it compares with the requested RPM.</summary>
+    public class FanReading
+    {
+        /// <summary>The SAM fan instance, 1-based.</summary>
+        public byte Instance { get; set; }
+
+        public int Rpm { get; set; }
+
+        /// <summary>True when read from the fan's tachometer through the SAM; false when it came from SMF telemetry.</summary>
+        public bool IsDirectSam { get; set; }
+
+        public int TargetRpm { get; set; }
+        public FanTargetState TargetState { get; set; }
+    }
+
     public class SystemThermalSnapshot
     {
         public DateTime Timestamp { get; set; } = DateTime.UtcNow;
@@ -81,12 +97,60 @@ namespace SurfaceToolbox.Core.Models
         public double CpuFrequencyMhz { get; set; }
         public bool IsPluggedIn { get; set; }
         public int BatteryPercentage { get; set; }
+
+        /// <summary>Fan 1's speed (0 if fan 1 could not be read).</summary>
         public int FanRpm { get; set; }
+
         public int TargetFanRpm { get; set; }
+
+        /// <summary>The least favourable target state across the fans that were read.</summary>
         public FanTargetState FanTargetState { get; set; }
+
         public int SmfFanProfile { get; set; } = 2;
         public double Pl1Watts { get; set; }
         public double Pl2Watts { get; set; }
+
+        /// <summary>False when SMF reported no power limits (PL1/PL2 are then 0).</summary>
+        public bool HasPowerLimits { get; set; }
+
         public bool IsDirectSamAvailable { get; set; }
+        public bool IsSmfAvailable { get; set; }
+
+        /// <summary>Every fan that could be read, in instance order.</summary>
+        public List<FanReading> Fans { get; set; } = new();
+
+        /// <summary>How many fans the device has (0 on a fanless device).</summary>
+        public int FanCount { get; set; }
+
+        /// <summary>
+        /// Every fan's speed in 0-based instance order (index 0 = fan 1); -1 marks a fan slot that
+        /// could not be read in this snapshot.
+        /// </summary>
+        public IReadOnlyList<int> FanRpms
+        {
+            get
+            {
+                if (Fans == null || Fans.Count == 0)
+                    return FanCount > 0 ? new[] { FanRpm } : Array.Empty<int>();
+
+                int slots = FanCount;
+                foreach (FanReading fan in Fans)
+                {
+                    if (fan.Instance > slots)
+                        slots = fan.Instance;
+                }
+                if (slots <= 0)
+                    return Array.Empty<int>();
+
+                int[] rpms = new int[slots];
+                Array.Fill(rpms, -1);
+                foreach (FanReading fan in Fans)
+                {
+                    if (fan.Instance >= 1 && fan.Instance <= slots)
+                        rpms[fan.Instance - 1] = fan.Rpm;
+                }
+                return rpms;
+            }
+        }
     }
 }

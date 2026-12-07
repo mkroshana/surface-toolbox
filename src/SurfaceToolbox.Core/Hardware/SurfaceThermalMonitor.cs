@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Management;
+using System.Runtime.InteropServices;
 using System.Threading;
 using SurfaceToolbox.Core.Models;
 
@@ -11,6 +12,7 @@ namespace SurfaceToolbox.Core.Hardware
         private readonly Timer _timer;
         private readonly Timer _keepAliveTimer;
         private readonly SurfacePowerManager _powerManager;
+        private readonly bool _useSurfacePro9ZoneLabels;
         private int _isDisposed;
         private int _isPolling;
         private int _isMaintainingFan;
@@ -23,6 +25,8 @@ namespace SurfaceToolbox.Core.Hardware
 
         public event Action<SystemThermalSnapshot>? SnapshotUpdated;
 
+        // What each ACPI thermal zone measures on the Surface Pro 9. Other models number their
+        // zones differently, so they keep the generic "Thermal Zone" names.
         private static readonly Dictionary<string, string> ZoneLabels = new(StringComparer.OrdinalIgnoreCase)
         {
             { "_sb.tz01", "SoC / Package Core" },
@@ -38,9 +42,24 @@ namespace SurfaceToolbox.Core.Hardware
             { "_sb.tz0b", "Ambient Sensor" }
         };
 
-        public SurfaceThermalMonitor(SurfacePowerManager powerManager, int pollIntervalMs = 1000)
+        // The original signature, kept so callers built against it (and scripts) bind unchanged.
+        public SurfaceThermalMonitor(SurfacePowerManager powerManager, int pollIntervalMs)
+            : this(powerManager, pollIntervalMs, null)
+        {
+        }
+
+        public SurfaceThermalMonitor(SurfacePowerManager powerManager, int pollIntervalMs = 1000, SurfaceDeviceInfo? deviceInfo = null)
         {
             _powerManager = powerManager;
+
+            string model = deviceInfo?.Model ?? string.Empty;
+            if (string.IsNullOrWhiteSpace(model))
+                model = SurfaceDeviceDetector.ReadModelFromRegistry();
+            bool isArm64 = deviceInfo?.IsArm64 ?? (RuntimeInformation.OSArchitecture == Architecture.Arm64);
+            _useSurfacePro9ZoneLabels = !isArm64 &&
+                                       model.Contains("Surface Pro 9", StringComparison.OrdinalIgnoreCase) &&
+                                       !model.Contains("5G", StringComparison.OrdinalIgnoreCase);
+
             _keepAliveTimer = new Timer(OnKeepAliveTick, null, 1000, 1000);
             _timer = new Timer(OnTimerTick, null, 50, pollIntervalMs);
         }
@@ -128,7 +147,7 @@ namespace SurfaceToolbox.Core.Hardware
                         if (tempCelsius < 0 || tempCelsius > 125) continue;
 
                         string cleanKey = name.Replace("\\", "").ToLowerInvariant();
-                        string friendlyName = ZoneLabels.TryGetValue(cleanKey, out var label) ? label : $"Thermal Zone {name}";
+                        string friendlyName = _useSurfacePro9ZoneLabels && ZoneLabels.TryGetValue(cleanKey, out var label) ? label : $"Thermal Zone {name}";
                         double throttleReasons = Convert.ToDouble(obj["ThrottleReasons"] ?? 0);
                         if (throttleReasons > 0) anyThrottling = true;
 
@@ -164,13 +183,43 @@ namespace SurfaceToolbox.Core.Hardware
                 _powerManager.UpdateThermalSafety(snapshot.PeakTemperatureCelsius, anyThrottling);
             }
 
-            // 3. Read live Fan RPM & SMF Telemetry
-            if (_powerManager.SamClient.TryReadFanRpm(out int fanRpm, out bool isDirectSam))
+            // 3. Read live Fan RPM (every fan) & SMF Telemetry
+            snapshot.IsSmfAvailable = _powerManager.SamClient.IsSmfTelemetryAvailable;
+            SamFanCapabilities fanCapabilities = _powerManager.FanCapabilities;
+            int maxInstance = 0;
+            if (_powerManager.SamClient.TryReadAllFanRpm(out IReadOnlyList<FanRpmReading> readings))
             {
-                snapshot.FanRpm = fanRpm;
-                snapshot.FanTargetState = isDirectSam
-                    ? _powerManager.EvaluateFanTarget(fanRpm)
-                    : (snapshot.TargetFanRpm > 0 ? FanTargetState.Settling : FanTargetState.Auto);
+                foreach (FanRpmReading reading in readings)
+                {
+                    if (reading.Instance > maxInstance)
+                        maxInstance = reading.Instance;
+
+                    snapshot.Fans.Add(new FanReading
+                    {
+                        Instance = reading.Instance,
+                        Rpm = reading.Rpm,
+                        IsDirectSam = reading.IsDirectSam,
+                        TargetRpm = snapshot.TargetFanRpm,
+                        TargetState = reading.IsDirectSam
+                            ? _powerManager.EvaluateFanTarget(reading.Rpm, reading.Instance)
+                            : (snapshot.TargetFanRpm > 0 ? FanTargetState.Settling : FanTargetState.Auto)
+                    });
+                }
+            }
+
+            snapshot.FanCount = Math.Max(fanCapabilities.FanCount, maxInstance);
+            if (snapshot.Fans.Count > 0)
+            {
+                FanReading? fan1 = snapshot.Fans.Find(f => f.Instance == 1);
+                snapshot.FanRpm = fan1?.Rpm ?? 0;
+
+                FanTargetState worst = snapshot.Fans[0].TargetState;
+                foreach (FanReading fan in snapshot.Fans)
+                {
+                    if (TargetStateSeverity(fan.TargetState) > TargetStateSeverity(worst))
+                        worst = fan.TargetState;
+                }
+                snapshot.FanTargetState = worst;
             }
             else if (snapshot.TargetFanRpm > 0)
             {
@@ -183,10 +232,16 @@ namespace SurfaceToolbox.Core.Hardware
                 snapshot.SmfFanProfile = smfProf;
             }
 
-            if (_powerManager.SamClient.TryReadPowerLimits(out double pl1W, out double pl2W))
+            snapshot.HasPowerLimits = _powerManager.SamClient.TryReadPowerLimits(out double pl1W, out double pl2W);
+            if (snapshot.HasPowerLimits)
             {
                 snapshot.Pl1Watts = pl1W;
                 snapshot.Pl2Watts = pl2W;
+            }
+            else
+            {
+                snapshot.Pl1Watts = 0;
+                snapshot.Pl2Watts = 0;
             }
 
             // 4. Read CPU stats (effective frequency = base ProcessorFrequency * PercentProcessorPerformance / 100)
@@ -221,6 +276,17 @@ namespace SurfaceToolbox.Core.Hardware
 
             return snapshot;
         }
+
+        // Which fan's state the snapshot reports when fans disagree: a fan the firmware is not
+        // letting follow the target outranks one held above it, then one still settling.
+        private static int TargetStateSeverity(FanTargetState state) => state switch
+        {
+            FanTargetState.NotApplied => 4,
+            FanTargetState.HeldAboveTarget => 3,
+            FanTargetState.Settling => 2,
+            FanTargetState.Applied => 1,
+            _ => 0
+        };
 
         public void Dispose()
         {

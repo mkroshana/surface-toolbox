@@ -5,6 +5,7 @@
     <Nullable>enable</Nullable>
     <LangVersion>latest</LangVersion>
     <ImplicitUsings>enable</ImplicitUsings>
+    <!-- Built as AnyCPU IL (build.ps1 passes Platform "Any CPU"): it runs natively in an x64 or ARM64 process and stays at the standard bin\<Configuration>\net8.0-windows path the scripts load from. -->
     <Platforms>x64;AnyCPU</Platforms>
   </PropertyGroup>
 

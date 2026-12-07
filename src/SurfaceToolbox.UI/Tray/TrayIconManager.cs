@@ -26,6 +26,7 @@ namespace SurfaceToolbox.UI.Tray
         private ToolStripMenuItem? _balancedItem;
         private ToolStripMenuItem? _betterItem;
         private ToolStripMenuItem? _bestItem;
+        private ToolStripMenuItem? _resetFanItem;
         private Font? _headerFont;
         private Icon? _generatedIcon;
 
@@ -51,16 +52,22 @@ namespace SurfaceToolbox.UI.Tray
             {
                 if (e.PropertyName == nameof(MainViewModel.CurrentPeakTemp) ||
                     e.PropertyName == nameof(MainViewModel.CurrentFanRpm) ||
+                    e.PropertyName == nameof(MainViewModel.FanRpmSummary) ||
                     e.PropertyName == nameof(MainViewModel.ActiveProfile))
                 {
                     UpdateTooltip();
                     UpdateActiveProfileCheckmarks();
+                }
+                else if (e.PropertyName == nameof(MainViewModel.IsFanControlAvailable))
+                {
+                    UpdateResetFanItem();
                 }
             };
             _viewModel.PropertyChanged += _viewModelPropertyChangedHandler;
 
             UpdateTooltip();
             UpdateActiveProfileCheckmarks();
+            UpdateResetFanItem();
         }
 
         private void BuildContextMenu()
@@ -86,9 +93,13 @@ namespace SurfaceToolbox.UI.Tray
 
             menu.Items.Add(new ToolStripSeparator());
 
-            var resetFanItem = new ToolStripMenuItem("Reset Fan Speed (Auto)", null, (s, e) => _viewModel.ResetFanOnly());
+            // Only offered where the app can drive a fan; shown or hidden as that changes.
+            _resetFanItem = new ToolStripMenuItem("Reset Fan Speed (Auto)", null, (s, e) => _viewModel.ResetFanOnly())
+            {
+                Visible = _viewModel.IsFanControlAvailable
+            };
             var stockItem = new ToolStripMenuItem("Reset to Stock Defaults", null, (s, e) => _viewModel.RestoreStock());
-            menu.Items.Add(resetFanItem);
+            menu.Items.Add(_resetFanItem);
             menu.Items.Add(stockItem);
 
             menu.Items.Add(new ToolStripSeparator());
@@ -107,12 +118,44 @@ namespace SurfaceToolbox.UI.Tray
         {
             try
             {
-                string text = $"Surface: {_viewModel.ActiveProfile.Name}\nFan: {_viewModel.CurrentFanRpm} RPM | Peak: {_viewModel.CurrentPeakTemp:F1}°C";
+                // The tray tooltip is kept to 63 characters, the limit older Windows builds apply.
+                string name = _viewModel.ActiveProfile.Name;
+                double peak = _viewModel.CurrentPeakTemp;
+                string fans = _viewModel.FanRpmSummary;
+                string text;
+                if (string.IsNullOrEmpty(fans))
+                {
+                    // No fan to report (fanless, or none the app can read).
+                    text = $"Surface: {name}\nPeak: {peak:F1}°C";
+                    if (text.Length > 63)
+                    {
+                        text = $"Surface: {name} ({peak:F0}°C)";
+                    }
+                }
+                else
+                {
+                    string label = _viewModel.IsMultiFan ? "Fans" : "Fan";
+                    text = $"Surface: {name}\n{label}: {fans} | Peak: {peak:F1}°C";
+                    if (text.Length > 63)
+                    {
+                        text = $"Surface: {fans} ({peak:F0}°C)";
+                    }
+                }
+
                 if (text.Length > 63)
                 {
-                    text = $"Surface: {_viewModel.CurrentFanRpm} RPM ({_viewModel.CurrentPeakTemp:F0}°C)";
+                    text = text.Substring(0, 63);
                 }
                 _notifyIcon.Text = text;
+            }
+            catch { }
+        }
+
+        private void UpdateResetFanItem()
+        {
+            try
+            {
+                if (_resetFanItem != null) _resetFanItem.Visible = _viewModel.IsFanControlAvailable;
             }
             catch { }
         }

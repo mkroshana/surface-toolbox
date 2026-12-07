@@ -2,6 +2,8 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
+using System.Text;
+using System.Threading;
 
 namespace SurfaceToolbox.Core.Models
 {
@@ -14,7 +16,14 @@ namespace SurfaceToolbox.Core.Models
         double CpuLoadPercent,
         double CpuMhz,
         bool PluggedIn,
-        int BatteryPercent);
+        int BatteryPercent)
+    {
+        /// <summary>
+        /// Every fan's RPM by instance (index 0 = fan 1), when the reading carried per-fan values;
+        /// -1 marks a fan that could not be read that time. Null for single-value readings.
+        /// </summary>
+        public IReadOnlyList<int>? FanRpms { get; init; }
+    }
 
     /// <summary>
     /// Keeps the most recent readings in memory, oldest overwritten first. Nothing is written to
@@ -29,6 +38,7 @@ namespace SurfaceToolbox.Core.Models
         private readonly object _lock = new();
         private int _next;
         private int _count;
+        private int _fanCount = 1;
 
         public TelemetryHistory(int capacity = DefaultCapacity)
         {
@@ -43,9 +53,19 @@ namespace SurfaceToolbox.Core.Models
             get { lock (_lock) { return _count; } }
         }
 
+        /// <summary>
+        /// How many fans the device has, which sets the CSV's fan columns: 1 keeps the original
+        /// single fan_rpm column, 0 leaves it empty, and 2 or more add fan2_rpm onwards.
+        /// </summary>
+        public int FanCount
+        {
+            get => Volatile.Read(ref _fanCount);
+            set => Volatile.Write(ref _fanCount, Math.Max(0, value));
+        }
+
         public void Add(SystemThermalSnapshot snapshot)
         {
-            Add(new TelemetrySample(
+            var sample = new TelemetrySample(
                 snapshot.Timestamp,
                 snapshot.PeakTemperatureCelsius,
                 snapshot.AverageTemperatureCelsius,
@@ -53,7 +73,32 @@ namespace SurfaceToolbox.Core.Models
                 snapshot.CpuPerformancePercent,
                 snapshot.CpuFrequencyMhz,
                 snapshot.IsPluggedIn,
-                snapshot.BatteryPercentage));
+                snapshot.BatteryPercentage);
+
+            if (snapshot.Fans is { Count: > 0 } fans)
+                sample = sample with { FanRpms = FanRpmsByInstance(fans) };
+
+            Add(sample);
+        }
+
+        // One slot per instance up to the highest one read, so a fan that was missed does not
+        // shift the others into its column.
+        private static int[]? FanRpmsByInstance(List<FanReading> fans)
+        {
+            int highest = 0;
+            foreach (FanReading fan in fans)
+                highest = Math.Max(highest, fan.Instance);
+            if (highest == 0)
+                return null;
+
+            int[] rpms = new int[highest];
+            Array.Fill(rpms, -1);
+            foreach (FanReading fan in fans)
+            {
+                if (fan.Instance > 0)
+                    rpms[fan.Instance - 1] = fan.Rpm;
+            }
+            return rpms;
         }
 
         public void Add(TelemetrySample sample)
@@ -117,25 +162,60 @@ namespace SurfaceToolbox.Core.Models
             return result;
         }
 
-        /// <summary>Writes every recorded reading as CSV, oldest first, with culture-independent numbers.</summary>
+        /// <summary>
+        /// Writes every recorded reading as CSV, oldest first, with culture-independent numbers.
+        /// Fan columns follow <see cref="FanCount"/>; a fan with no reading is left empty.
+        /// </summary>
         public int WriteCsv(TextWriter writer)
         {
             TelemetrySample[] samples = Snapshot();
             CultureInfo inv = CultureInfo.InvariantCulture;
-            writer.WriteLine("time_utc,peak_temp_c,average_temp_c,fan_rpm,cpu_load_percent,cpu_mhz,plugged_in,battery_percent");
+            int fanCount = FanCount;
+
+            var header = new StringBuilder("time_utc,peak_temp_c,average_temp_c,fan_rpm,cpu_load_percent,cpu_mhz,plugged_in,battery_percent");
+            for (int fan = 2; fan <= fanCount; fan++)
+                header.Append(",fan").Append(fan.ToString(inv)).Append("_rpm");
+            writer.WriteLine(header.ToString());
+
             foreach (TelemetrySample s in samples)
             {
-                writer.WriteLine(string.Join(",",
+                string fanRpm = fanCount switch
+                {
+                    0 => string.Empty,
+                    1 => s.FanRpm.ToString(inv),
+                    _ => FanColumn(s, 1, inv)
+                };
+
+                string row = string.Join(",",
                     s.TimestampUtc.ToString("yyyy-MM-ddTHH:mm:ssZ", inv),
                     s.PeakTempC.ToString("0.0", inv),
                     s.AverageTempC.ToString("0.0", inv),
-                    s.FanRpm.ToString(inv),
+                    fanRpm,
                     s.CpuLoadPercent.ToString("0.#", inv),
                     s.CpuMhz.ToString("0", inv),
                     s.PluggedIn ? "1" : "0",
-                    s.BatteryPercent.ToString(inv)));
+                    s.BatteryPercent.ToString(inv));
+
+                if (fanCount >= 2)
+                {
+                    var line = new StringBuilder(row);
+                    for (int fan = 2; fan <= fanCount; fan++)
+                        line.Append(',').Append(FanColumn(s, fan, inv));
+                    row = line.ToString();
+                }
+
+                writer.WriteLine(row);
             }
             return samples.Length;
+        }
+
+        // One fan's value for a multi-fan CSV. A reading without per-fan values only has fan 1's.
+        private static string FanColumn(TelemetrySample sample, int fan, CultureInfo inv)
+        {
+            if (sample.FanRpms is IReadOnlyList<int> rpms)
+                return fan - 1 < rpms.Count && rpms[fan - 1] >= 0 ? rpms[fan - 1].ToString(inv) : string.Empty;
+
+            return fan == 1 ? sample.FanRpm.ToString(inv) : string.Empty;
         }
     }
 }

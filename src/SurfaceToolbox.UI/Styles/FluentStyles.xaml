@@ -23,6 +23,9 @@
     <SolidColorBrush x:Key="AccentOrange" Color="#FBBF24" />
     <SolidColorBrush x:Key="AccentRed" Color="#F87171" />
 
+    <!-- Shows an element when a bound flag is true and collapses it otherwise. -->
+    <BooleanToVisibilityConverter x:Key="BoolToVisibility" />
+
     <!-- Vector Icon Geometries (Segoe Fluent / MDL2 aligned) -->
     <!-- Fan Impeller -->
     <Geometry x:Key="FanGeometry">

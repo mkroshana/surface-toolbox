@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Collections.ObjectModel;
 using System.ComponentModel;
 using System.Diagnostics;
@@ -13,6 +14,17 @@ namespace SurfaceToolbox.UI.ViewModels
 {
     public class MainViewModel : INotifyPropertyChanged, IDisposable
     {
+        // Everything that follows from the fan presentation, raised together when it is rebuilt.
+        private static readonly string[] FanPresentationProperties =
+        {
+            nameof(FanCount), nameof(HasFan), nameof(IsMultiFan), nameof(IsSingleFanLayout),
+            nameof(IsFanControlAvailable), nameof(IsFanControlUnavailable), nameof(FanCardTitle),
+            nameof(FanRpmSummary), nameof(CurrentFanRpmFormatted), nameof(FanStateSubtitle),
+            nameof(FanSliderMaximumRpm), nameof(FanSliderTicks), nameof(FanRangeText), nameof(FanRangeToolTip),
+            nameof(ManualSliderCeilingText), nameof(FanControlUnavailableText), nameof(PowerModeHintText),
+            nameof(StockResetDescription), nameof(HardwareModeBadgeText)
+        };
+
         private readonly SurfacePowerManager _powerManager;
         private readonly SurfaceThermalMonitor _thermalMonitor;
         private readonly ProfileManager _profileManager;
@@ -27,9 +39,20 @@ namespace SurfaceToolbox.UI.ViewModels
         private int _manualSliderRpm;
         private int _smfFanProfile = 2;
         private FanTargetState _fanTargetState;
-        private double _pl1Watts = 13;
-        private double _pl2Watts = 28;
+
+        // 0 (shown as N/A) until SMF reports power limits; not every Surface does.
+        private double _pl1Watts;
+        private double _pl2Watts;
+        private bool _hasPowerLimits;
+
         private bool _isDirectSamAvailable;
+        private bool _isSmfAvailable;
+        private bool _isFanControlAvailable;
+        private SamFanCapabilities _capabilities;
+        private FanPresentation _presentation;
+        private int _maxObservedFanCount;
+        private System.Windows.Media.DoubleCollection _fanSliderTicks;
+        private IReadOnlyList<int> _latestFanRpms = Array.Empty<int>();
         private string _powerSourceText = "Detecting...";
         private string _statusMessage;
         private CoolingProfile _activeProfile;
@@ -43,6 +66,7 @@ namespace SurfaceToolbox.UI.ViewModels
         public MainViewModel(SurfaceDeviceInfo? deviceInfo = null)
         {
             Zones = new ObservableCollection<ThermalZoneInfo>();
+            Fans = new ObservableCollection<FanDisplayItem>();
 
             _powerManager = new SurfacePowerManager();
             _profileManager = new ProfileManager(_powerManager);
@@ -52,10 +76,30 @@ namespace SurfaceToolbox.UI.ViewModels
             _editingSource = _sourceInUse;
             _activeProfile = _profileManager.ActiveProfile;
             _isDirectSamAvailable = _powerManager.IsDirectSamAvailable;
+            _isSmfAvailable = _powerManager.SamClient.IsSmfTelemetryAvailable;
             _targetFanRpm = _powerManager.ActiveTargetRpm;
-            _statusMessage = _isDirectSamAvailable
+
+            // Read cached capabilities without blocking the UI thread; the monitor's first background
+            // tick (at 50 ms) performs the hardware SAM probe and refreshes the UI once ready.
+            _capabilities = _powerManager.CachedFanCapabilities;
+            _isFanControlAvailable = _powerManager.CachedCanControlFan;
+            _maxObservedFanCount = _capabilities.FanCount;
+            _presentation = FanPresentation.From(_capabilities, _isFanControlAvailable, _maxObservedFanCount);
+            _fanSliderTicks = BuildSliderTicks(_presentation);
+            SyncFanItems();
+            History.Configure(_presentation.FanCount);
+
+            // Read once now as well, so the first frame shows real limits (or N/A), not placeholders.
+            if (_powerManager.SamClient.TryReadPowerLimits(out double pl1, out double pl2))
+            {
+                _pl1Watts = pl1;
+                _pl2Watts = pl2;
+                _hasPowerLimits = true;
+            }
+
+            _statusMessage = _capabilities.ProbeState == CapabilityProbeState.NotProbed && _isDirectSamAvailable
                 ? "Direct SAM Hardware Fan Control Active"
-                : "SMF Overlay Control Active (Run as Administrator for Direct RPM Control)";
+                : DescribeControlMode();
 
             SelectQuietCommand = new RelayCommand(_ => SetProfile(CoolingProfileType.Quiet, _editingSource));
             SelectBalancedCommand = new RelayCommand(_ => SetProfile(CoolingProfileType.Balanced, _editingSource));
@@ -68,12 +112,12 @@ namespace SurfaceToolbox.UI.ViewModels
             OpenEmailCommand = new RelayCommand(_ => OpenExternalLink("mailto:mkroshana@gmail.com"));
 
             _profileManager.ActiveProfileChanged += OnProfileChanged;
-            _thermalMonitor = new SurfaceThermalMonitor(_powerManager, 1000);
+            _thermalMonitor = new SurfaceThermalMonitor(_powerManager, 1000, _deviceInfo);
             _thermalMonitor.SnapshotUpdated += OnSnapshotUpdated;
         }
 
-        public string DeviceName => string.IsNullOrWhiteSpace(_deviceInfo.Model) ? "Surface Pro 9" : _deviceInfo.Model;
-        public string ProcessorName => string.IsNullOrWhiteSpace(_deviceInfo.ProcessorName) ? "Intel Core Processor" : _deviceInfo.ProcessorName;
+        public string DeviceName => string.IsNullOrWhiteSpace(_deviceInfo.Model) ? "Surface" : _deviceInfo.Model;
+        public string ProcessorName => string.IsNullOrWhiteSpace(_deviceInfo.ProcessorName) ? string.Empty : _deviceInfo.ProcessorName;
 
         public double CurrentPeakTemp
         {
@@ -104,7 +148,8 @@ namespace SurfaceToolbox.UI.ViewModels
             }
         }
 
-        public string CurrentFanRpmFormatted => $"{_currentFanRpm} RPM";
+        /// <summary>The fan card's large reading: fan 1's speed, "Fanless" or "N/A".</summary>
+        public string CurrentFanRpmFormatted => _presentation.Headline(_latestFanRpms);
 
         public int TargetFanRpm
         {
@@ -130,35 +175,58 @@ namespace SurfaceToolbox.UI.ViewModels
             }
         }
 
-        public string FanStateSubtitle => _isDirectSamAvailable && _targetFanRpm > 0
-            ? (_powerManager.IsThermalSafetyActive
-                ? $"Target {_targetFanRpm} RPM (Thermal Safety)"
-                : _fanTargetState switch
+        public string FanStateSubtitle
+        {
+            get
+            {
+                if (!_isFanControlAvailable)
                 {
-                    FanTargetState.HeldAboveTarget => $"Target {_targetFanRpm} RPM (EC Thermal Floor)",
-                    FanTargetState.NotApplied => $"Target {_targetFanRpm} RPM (EC Controlled)",
-                    _ => $"Target {_targetFanRpm} RPM (SAM Direct)"
-                })
-            : $"Auto Curve (SMF Profile {_smfFanProfile})";
+                    return _presentation.HasFan
+                        ? "Firmware-Managed Fan"
+                        : _presentation.Cooling == CoolingArchitecture.Passive ? "Passive Cooling" : "Passive or Firmware-Managed Cooling";
+                }
+
+                return _isDirectSamAvailable && _targetFanRpm > 0
+                    ? (_powerManager.IsThermalSafetyActive
+                        ? $"Target {_targetFanRpm} RPM (Thermal Safety)"
+                        : _fanTargetState switch
+                        {
+                            FanTargetState.HeldAboveTarget => $"Target {_targetFanRpm} RPM (EC Thermal Floor)",
+                            FanTargetState.NotApplied => $"Target {_targetFanRpm} RPM (EC Controlled)",
+                            _ => $"Target {_targetFanRpm} RPM (SAM Direct)"
+                        })
+                    : $"Auto Curve (SMF Profile {_smfFanProfile})";
+            }
+        }
 
         public int ManualSliderRpm
         {
             get => _manualSliderRpm;
             set
             {
-                int rounded = (int)(Math.Round(value / 100.0) * 100);
-                int normalized = rounded <= 0
-                    ? 0
-                    : Math.Clamp(rounded, (int)SurfaceSamClient.MinManualFanRpm, (int)SurfaceSamClient.MaxManualFanRpm);
-
+                int normalized = _presentation.NormalizeSliderRpm(value);
                 if (SetField(ref _manualSliderRpm, normalized))
                 {
                     OnPropertyChanged(nameof(ManualSliderRpmFormatted));
+                    OnPropertyChanged(nameof(ManualSliderCeilingText));
                 }
             }
         }
 
         public string ManualSliderRpmFormatted => _manualSliderRpm > 0 ? $"{_manualSliderRpm} RPM" : "Auto (0 RPM)";
+
+        /// <summary>The acoustic cap the slider's position would send with it; empty for Auto.</summary>
+        public string ManualSliderCeilingText
+        {
+            get
+            {
+                if (_manualSliderRpm <= 0)
+                    return string.Empty;
+
+                ushort rpm = (ushort)Math.Min(_manualSliderRpm, ushort.MaxValue);
+                return _presentation.CeilingText(_manualSliderRpm, _capabilities.PlanCeiling(rpm));
+            }
+        }
 
         public double Pl1Watts
         {
@@ -172,7 +240,12 @@ namespace SurfaceToolbox.UI.ViewModels
             set { if (SetField(ref _pl2Watts, value)) OnPropertyChanged(nameof(PowerLimitsFormatted)); }
         }
 
-        public string PowerLimitsFormatted => $"{_pl1Watts:F0}W / {_pl2Watts:F0}W";
+        public string PowerLimitsFormatted => FanPresentation.FormatPowerLimits(_pl1Watts, _pl2Watts);
+
+        /// <summary>True once SMF has reported power limits on this device.</summary>
+        public bool HasPowerLimits => _hasPowerLimits;
+
+        public string PowerLimitsCaption => _hasPowerLimits ? "SMF PL1 / PL2" : "Not Reported on This Device";
 
         public double CpuFrequency
         {
@@ -215,7 +288,33 @@ namespace SurfaceToolbox.UI.ViewModels
             }
         }
 
-        public string HardwareModeBadgeText => _isDirectSamAvailable ? "SAM Direct + SMF" : "SMF Overlay Only";
+        public string HardwareModeBadgeText => _presentation.BadgeText(_isDirectSamAvailable, _isSmfAvailable);
+
+        // The fans as probed: how many, whether the app can drive them, and what the page shows for them.
+        public int FanCount => _presentation.FanCount;
+        public bool HasFan => _presentation.HasFan;
+        public bool IsMultiFan => _presentation.IsMultiFan;
+        public bool IsSingleFanLayout => _presentation.IsSingleFanLayout;
+
+        /// <summary>True when the SAM can be reached and has a fan the app can drive.</summary>
+        public bool IsFanControlAvailable => _isFanControlAvailable;
+        public bool IsFanControlUnavailable => !_isFanControlAvailable;
+
+        /// <summary>One entry per fan, updated in place; shown on devices with more than one fan.</summary>
+        public ObservableCollection<FanDisplayItem> Fans { get; }
+
+        public string FanCardTitle => _presentation.FanCardTitle;
+
+        /// <summary>Every fan's speed on one line ("5950 / 5948 RPM"); empty on a device without a fan.</summary>
+        public string FanRpmSummary => _presentation.Summary(_latestFanRpms);
+
+        public double FanSliderMaximumRpm => _presentation.EffectiveMaxRpm;
+        public System.Windows.Media.DoubleCollection FanSliderTicks => _fanSliderTicks;
+        public string FanRangeText => _presentation.RangeText;
+        public string FanRangeToolTip => _presentation.RangeToolTip;
+        public string FanControlUnavailableText => _presentation.ControlUnavailableText;
+        public string PowerModeHintText => _presentation.PowerModeHintText;
+        public string StockResetDescription => _presentation.StockResetDescription;
 
         /// <summary>The power mode of the power source in use; shown in the header badge and tray.</summary>
         public CoolingProfile ActiveProfile
@@ -348,13 +447,16 @@ namespace SurfaceToolbox.UI.ViewModels
         // Changes the fan speed only. The power mode is left as it is.
         public void ApplyManualRpm()
         {
-            if (!_powerManager.IsDirectSamAvailable)
+            if (!_isFanControlAvailable)
             {
-                StatusMessage = "Administrator privileges required for direct SAM RPM override.";
+                StatusMessage = DescribeFanControlUnavailable();
                 return;
             }
 
-            ushort target = (ushort)Math.Clamp(_manualSliderRpm, 0, SurfaceSamClient.MaxManualFanRpm);
+            // Within the range the presentation and probed fans allow; 0 stays 0 (automatic control).
+            ushort target = _manualSliderRpm <= 0
+                ? (ushort)0
+                : (ushort)Math.Clamp(_manualSliderRpm, _presentation.EffectiveMinRpm, _presentation.EffectiveMaxRpm);
             bool ok = _profileManager.SetManualRpm(target);
             if (ok)
             {
@@ -374,6 +476,12 @@ namespace SurfaceToolbox.UI.ViewModels
 
         public void ResetFanOnly()
         {
+            if (!_isFanControlAvailable)
+            {
+                StatusMessage = DescribeFanControlUnavailable();
+                return;
+            }
+
             bool ok = _profileManager.ResetFanSpeedOnly();
             if (ok)
             {
@@ -387,6 +495,29 @@ namespace SurfaceToolbox.UI.ViewModels
             {
                 StatusMessage = "Failed to reset fan speed.";
             }
+        }
+
+        // Why a fan request was refused: no fan to drive, or no direct SAM access.
+        private string DescribeFanControlUnavailable()
+        {
+            if (_presentation.FanCount == 0)
+                return "This device has no controllable fan.";
+            if (!_powerManager.IsDirectSamAvailable)
+                return "Administrator privileges required for direct SAM RPM override.";
+            return "This device's fan does not accept speed commands from the app.";
+        }
+
+        // The status line at start-up: what the app can control on this device.
+        private string DescribeControlMode()
+        {
+            if (_isFanControlAvailable)
+                return "Direct SAM Hardware Fan Control Active";
+
+            // A Serial Hub that is there but could not be opened needs administrator rights.
+            if (!_isDirectSamAvailable && _deviceInfo.IsSerialHubPresent)
+                return "SMF Overlay Control Active (Run as Administrator for Direct RPM Control)";
+
+            return "Power Mode Control Active (no controllable fan on this device)";
         }
 
         public void OpenExternalLink(string uri)
@@ -413,7 +544,9 @@ namespace SurfaceToolbox.UI.ViewModels
                 string? failure = DescribeLastFailure();
                 StatusMessage = failure != null
                     ? $"Stock restore only partly applied: {failure}."
-                    : "OEM Stock Settings & Automatic SAM Fan Curve Restored";
+                    : _isFanControlAvailable
+                        ? "OEM Stock Settings & Automatic SAM Fan Curve Restored"
+                        : "OEM Stock Settings Restored";
                 IsStockRestored = true;
             }
             else
@@ -458,13 +591,127 @@ namespace SurfaceToolbox.UI.ViewModels
             }
         }
 
+        // Rebuilds the fan presentation when the probe's answer, the fan count read, or whether the
+        // fans can be driven right now has changed. Latches the highest fan count observed during the
+        // session so transient SMF hiccups never flicker the UI. Runs on the UI thread.
+        private void UpdateFanCapabilities(SamFanCapabilities capabilities, bool canControlFan, int readFanCount)
+        {
+            int observed = Math.Max(capabilities.FanCount, readFanCount);
+            if (observed > _maxObservedFanCount)
+                _maxObservedFanCount = observed;
+
+            int fanCount = Math.Max(capabilities.FanCount, _maxObservedFanCount);
+            if (ReferenceEquals(capabilities, _capabilities) &&
+                canControlFan == _isFanControlAvailable &&
+                fanCount == _presentation.FanCount)
+            {
+                return;
+            }
+
+            bool wasNotProbed = _capabilities.ProbeState == CapabilityProbeState.NotProbed;
+            _capabilities = capabilities;
+            _isFanControlAvailable = canControlFan;
+            _presentation = FanPresentation.From(capabilities, canControlFan, _maxObservedFanCount);
+            _fanSliderTicks = BuildSliderTicks(_presentation);
+            SyncFanItems();
+            History.Configure(_presentation.FanCount);
+
+            foreach (string propertyName in FanPresentationProperties)
+                OnPropertyChanged(propertyName);
+
+            if (wasNotProbed && capabilities.ProbeState != CapabilityProbeState.NotProbed && _targetFanRpm == 0)
+            {
+                StatusMessage = DescribeControlMode();
+            }
+
+            // A narrower range can leave the slider's position outside it.
+            ManualSliderRpm = _manualSliderRpm;
+        }
+
+        // Keeps one entry per fan, numbered from 1, without replacing the ones already shown.
+        private void SyncFanItems()
+        {
+            int count = _presentation.FanCount;
+            while (Fans.Count > count)
+                Fans.RemoveAt(Fans.Count - 1);
+            while (Fans.Count < count)
+                Fans.Add(new FanDisplayItem($"Fan {Fans.Count + 1}"));
+        }
+
+        // Slot-based fan readings: missed fans show as "—" (-1) rather than shifting Fan 2 into Fan 1.
+        private void UpdateFanReadings(SystemThermalSnapshot snapshot)
+        {
+            IReadOnlyList<int> rpms = snapshot.FanRpms;
+            for (int i = 0; i < Fans.Count; i++)
+            {
+                if (i < rpms.Count)
+                    Fans[i].Rpm = rpms[i];
+            }
+
+            if (SameReadings(rpms, _latestFanRpms))
+                return;
+
+            _latestFanRpms = rpms;
+            OnPropertyChanged(nameof(FanRpmSummary));
+            OnPropertyChanged(nameof(CurrentFanRpmFormatted));
+        }
+
+        private static bool SameReadings(IReadOnlyList<int> a, IReadOnlyList<int> b)
+        {
+            if (a.Count != b.Count) return false;
+            for (int i = 0; i < a.Count; i++)
+            {
+                if (a[i] != b[i]) return false;
+            }
+            return true;
+        }
+
+        // A missed read keeps the last limits on screen; once SMF has reported limits the tile
+        // keeps saying where they come from.
+        private void UpdatePowerLimits(SystemThermalSnapshot snapshot)
+        {
+            if (!snapshot.HasPowerLimits)
+                return;
+
+            if (!_hasPowerLimits)
+            {
+                _hasPowerLimits = true;
+                OnPropertyChanged(nameof(HasPowerLimits));
+                OnPropertyChanged(nameof(PowerLimitsCaption));
+            }
+
+            Pl1Watts = snapshot.Pl1Watts;
+            Pl2Watts = snapshot.Pl2Watts;
+        }
+
+        private void UpdateSmfAvailable(bool isSmfAvailable)
+        {
+            if (_isSmfAvailable == isSmfAvailable) return;
+            _isSmfAvailable = isSmfAvailable;
+            OnPropertyChanged(nameof(HardwareModeBadgeText));
+        }
+
+        private static System.Windows.Media.DoubleCollection BuildSliderTicks(FanPresentation presentation)
+        {
+            var ticks = new System.Windows.Media.DoubleCollection(presentation.SliderTicks);
+            ticks.Freeze();
+            return ticks;
+        }
+
         private void OnSnapshotUpdated(SystemThermalSnapshot snapshot)
         {
             if (_disposed) return;
 
+            // Read here, on the monitor's thread: both can wait on the SAM, which must not hold up the UI.
+            SamFanCapabilities capabilities = _powerManager.FanCapabilities;
+            bool canControlFan = _powerManager.CanControlFan;
+
             System.Windows.Application.Current?.Dispatcher?.InvokeAsync(() =>
             {
                 if (_disposed) return;
+
+                UpdateFanCapabilities(capabilities, canControlFan, snapshot.FanCount);
+                UpdateFanReadings(snapshot);
 
                 CurrentPeakTemp = snapshot.PeakTemperatureCelsius;
                 CurrentAvgTemp = snapshot.AverageTemperatureCelsius;
@@ -474,9 +721,9 @@ namespace SurfaceToolbox.UI.ViewModels
                 TargetFanRpm = snapshot.TargetFanRpm;
                 UpdateFanTargetState(snapshot.FanTargetState);
                 SmfFanProfile = snapshot.SmfFanProfile;
-                Pl1Watts = snapshot.Pl1Watts;
-                Pl2Watts = snapshot.Pl2Watts;
+                UpdatePowerLimits(snapshot);
                 IsDirectSamAvailable = snapshot.IsDirectSamAvailable;
+                UpdateSmfAvailable(snapshot.IsSmfAvailable);
                 History.Record(snapshot);
 
                 UpdateSourceInUse(snapshot.IsPluggedIn ? PowerSource.PluggedIn : PowerSource.Battery);

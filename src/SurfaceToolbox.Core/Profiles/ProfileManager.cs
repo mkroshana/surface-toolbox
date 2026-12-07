@@ -119,17 +119,24 @@ namespace SurfaceToolbox.Core.Profiles
 
         public bool SetManualRpm(int targetRpm)
         {
-            return _powerManager.SetManualFanRpm((ushort)Math.Clamp(targetRpm, 0, SurfaceSamClient.MaxManualFanRpm));
+            return _powerManager.SetManualFanRpm(ClampManualRpm(targetRpm));
         }
 
-        public bool SetManualFanRpm(ushort targetRpm)
-        {
-            return _powerManager.SetManualFanRpm(targetRpm);
-        }
+        // Same as SetManualRpm; both names are in use.
+        public bool SetManualFanRpm(ushort targetRpm) => SetManualRpm(targetRpm);
 
-        public bool SetManualFanRpm(int targetRpm)
+        public bool SetManualFanRpm(int targetRpm) => SetManualRpm(targetRpm);
+
+        // Brings an int request into ushort range, up to the highest RPM every fan accepts (the
+        // probed limit, or the app-wide limit before any fan has been probed). Uses the cached
+        // probe so UI-thread callers never block on SAM I/O.
+        private ushort ClampManualRpm(int targetRpm)
         {
-            return _powerManager.SetManualFanRpm((ushort)Math.Clamp(targetRpm, 0, SurfaceSamClient.MaxManualFanRpm));
+            ushort maxRpm = _powerManager.CachedFanCapabilities.MaxManualRpm;
+            if (maxRpm == 0)
+                maxRpm = SurfaceSamClient.MaxManualFanRpm;
+
+            return (ushort)Math.Clamp(targetRpm, 0, maxRpm);
         }
 
         public bool ResetFanSpeedOnly()

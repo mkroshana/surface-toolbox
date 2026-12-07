@@ -57,10 +57,46 @@
                         <StackPanel>
                             <StackPanel Orientation="Horizontal" Margin="0,0,0,4">
                                 <Path Data="{StaticResource TachometerGeometry}" Fill="{StaticResource AccentGreen}" Width="12" Height="12" Stretch="Uniform" VerticalAlignment="Center" Margin="0,0,6,0" />
-                                <TextBlock Text="Fan Tachometer" FontSize="11" FontWeight="SemiBold" Foreground="{StaticResource TextTertiary}" VerticalAlignment="Center" />
+                                <TextBlock Text="{Binding FanCardTitle}" FontSize="11" FontWeight="SemiBold" Foreground="{StaticResource TextTertiary}" VerticalAlignment="Center" />
                             </StackPanel>
-                            <TextBlock Text="{Binding CurrentFanRpmFormatted}" FontSize="28" FontWeight="Bold" Foreground="{StaticResource AccentGreen}" Margin="0,2,0,0" />
-                            <TextBlock Text="{Binding FanStateSubtitle}" FontSize="11" Foreground="{StaticResource TextSecondary}" Margin="0,4,0,0" TextTrimming="CharacterEllipsis" />
+
+                            <!-- One fan (or none): a single large reading; "Fanless" or "N/A" is dimmed. -->
+                            <TextBlock Text="{Binding CurrentFanRpmFormatted}" FontSize="28" FontWeight="Bold" Margin="0,2,0,0"
+                                       Visibility="{Binding IsSingleFanLayout, Converter={StaticResource BoolToVisibility}}">
+                                <TextBlock.Style>
+                                    <Style TargetType="TextBlock">
+                                        <Setter Property="Foreground" Value="{StaticResource AccentGreen}" />
+                                        <Style.Triggers>
+                                            <DataTrigger Binding="{Binding HasFan}" Value="False">
+                                                <Setter Property="Foreground" Value="{StaticResource TextTertiary}" />
+                                            </DataTrigger>
+                                        </Style.Triggers>
+                                    </Style>
+                                </TextBlock.Style>
+                            </TextBlock>
+
+                            <!-- Several fans: one reading each, side by side. The unit is set smaller
+                                 so two readings fit the card's width. -->
+                            <ItemsControl ItemsSource="{Binding Fans}" Margin="0,2,0,0" Focusable="False"
+                                          Visibility="{Binding IsMultiFan, Converter={StaticResource BoolToVisibility}}">
+                                <ItemsControl.ItemsPanel>
+                                    <ItemsPanelTemplate>
+                                        <UniformGrid Columns="2" />
+                                    </ItemsPanelTemplate>
+                                </ItemsControl.ItemsPanel>
+                                <ItemsControl.ItemTemplate>
+                                    <DataTemplate>
+                                        <StackPanel Margin="0,0,6,0">
+                                            <TextBlock Text="{Binding Label}" FontSize="10" Foreground="{StaticResource TextTertiary}" />
+                                            <TextBlock Foreground="{StaticResource AccentGreen}" FontWeight="SemiBold" ToolTip="{Binding RpmText}">
+                                                <Run Text="{Binding RpmNumberText, Mode=OneWay}" FontSize="20" /><Run Text="{Binding RpmUnitText, Mode=OneWay}" FontSize="11" />
+                                            </TextBlock>
+                                        </StackPanel>
+                                    </DataTemplate>
+                                </ItemsControl.ItemTemplate>
+                            </ItemsControl>
+
+                            <TextBlock Text="{Binding FanStateSubtitle}" ToolTip="{Binding FanStateSubtitle}" FontSize="11" Foreground="{StaticResource TextSecondary}" Margin="0,4,0,0" TextTrimming="CharacterEllipsis" />
                         </StackPanel>
                     </Border>
                 </Grid>
@@ -86,9 +122,20 @@
                             <StackPanel Grid.Column="0">
                                 <TextBlock Text="Power Limits" FontSize="11" Foreground="{StaticResource TextSecondary}" />
                                 <TextBlock Text="{Binding PowerLimitsFormatted}" FontSize="18" FontWeight="SemiBold" Foreground="{StaticResource TextPrimary}" Margin="0,3,0,0" />
-                                <TextBlock Text="SMF PL1 / PL2" FontSize="10" Foreground="{StaticResource TextTertiary}" Margin="0,2,0,0" />
+                                <TextBlock Text="{Binding PowerLimitsCaption}" FontSize="10" Foreground="{StaticResource TextTertiary}" Margin="0,2,0,0" TextTrimming="CharacterEllipsis" />
                             </StackPanel>
-                            <Path Grid.Column="1" Data="{StaticResource BoltGeometry}" Fill="{StaticResource AccentOrange}" Width="12" Height="12" Stretch="Uniform" VerticalAlignment="Top" Margin="0,2,0,0" Opacity="0.8" />
+                            <Path Grid.Column="1" Data="{StaticResource BoltGeometry}" Fill="{StaticResource AccentOrange}" Width="12" Height="12" Stretch="Uniform" VerticalAlignment="Top" Margin="0,2,0,0">
+                                <Path.Style>
+                                    <Style TargetType="Path">
+                                        <Setter Property="Opacity" Value="0.8" />
+                                        <Style.Triggers>
+                                            <DataTrigger Binding="{Binding HasPowerLimits}" Value="False">
+                                                <Setter Property="Opacity" Value="0.3" />
+                                            </DataTrigger>
+                                        </Style.Triggers>
+                                    </Style>
+                                </Path.Style>
+                            </Path>
                         </Grid>
                     </Border>
 
@@ -130,7 +177,7 @@
 
                 <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center">
                     <TextBlock Text="Power Mode" FontSize="13" FontWeight="SemiBold" Foreground="{StaticResource TextSecondary}" />
-                    <TextBlock Text=" • Power only, one mode per power source. Fan speed is set below." FontSize="12" Foreground="{StaticResource TextTertiary}" TextTrimming="CharacterEllipsis" />
+                    <TextBlock Text="{Binding PowerModeHintText}" FontSize="12" Foreground="{StaticResource TextTertiary}" TextTrimming="CharacterEllipsis" />
                 </StackPanel>
 
                 <!-- Which power source the four cards show and change. Windows switches between the
@@ -213,58 +260,89 @@
         <!-- Direct Manual Fan Speed Bar -->
         <Border Grid.Row="2" Background="{StaticResource CardBackground}" BorderBrush="{StaticResource CardBorder}" BorderThickness="1" CornerRadius="8" Padding="14,10" Margin="0,0,0,8">
             <Grid>
-                <Grid.ColumnDefinitions>
-                    <ColumnDefinition Width="250" />
-                    <ColumnDefinition Width="*" />
-                    <ColumnDefinition Width="100" />
-                    <ColumnDefinition Width="Auto" />
-                    <ColumnDefinition Width="Auto" />
-                </Grid.ColumnDefinitions>
+                <!-- A fan the app can drive: the speed slider and its buttons. The range and stops
+                     come from the probed fans. -->
+                <Grid Visibility="{Binding IsFanControlAvailable, Converter={StaticResource BoolToVisibility}}">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="250" />
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="Auto" MinWidth="110" />
+                        <ColumnDefinition Width="Auto" />
+                        <ColumnDefinition Width="Auto" />
+                    </Grid.ColumnDefinitions>
 
-                <StackPanel Grid.Column="0" VerticalAlignment="Center">
-                    <TextBlock Text="Fan Speed" FontSize="13" FontWeight="SemiBold" Foreground="{StaticResource TextPrimary}" />
-                    <TextBlock Text="Fan only: Auto or 2200–6000 RPM"
-                               ToolTip="Lowering speed works anytime down to the ~2170 RPM (20% PWM) EC floor. Raising speed above the EC's active thermal curve is firmware-limited while warm."
-                               FontSize="11" Foreground="{StaticResource TextSecondary}" Margin="0,2,0,0" />
-                </StackPanel>
-
-                <Slider Grid.Column="1"
-                        Minimum="0"
-                        Maximum="6000"
-                        Ticks="0,2200,2400,2600,2800,3000,3200,3400,3600,3800,4000,4200,4400,4600,4800,5000,5200,5400,5600,5800,6000"
-                        IsSnapToTickEnabled="True"
-                        Value="{Binding ManualSliderRpm, Mode=TwoWay}"
-                        VerticalAlignment="Center"
-                        Margin="12,0,12,0" />
-
-                <TextBlock Grid.Column="2"
-                           Text="{Binding ManualSliderRpmFormatted}"
-                           FontSize="13"
-                           FontWeight="SemiBold"
-                           Foreground="{StaticResource AccentBlue}"
-                           VerticalAlignment="Center"
-                           HorizontalAlignment="Right"
-                           Margin="0,0,14,0" />
-
-                <!-- Apply RPM Button (Primary) -->
-                <Button Grid.Column="3"
-                        Style="{StaticResource PrimaryActionButton}"
-                        Content="Apply RPM"
-                        Command="{Binding ApplyManualRpmCommand}"
-                        VerticalAlignment="Center"
-                        Margin="0,0,8,0" />
-
-                <!-- Reset Only Fan Speed Button (Secondary) -->
-                <Button Grid.Column="4"
-                        Style="{StaticResource SecondaryButton}"
-                        Command="{Binding ResetFanOnlyCommand}"
-                        ToolTip="Return the fan to automatic control. The power mode is not changed."
-                        VerticalAlignment="Center">
-                    <StackPanel Orientation="Horizontal">
-                        <Path Data="{StaticResource ResetGeometry}" Fill="{Binding Path=Foreground, RelativeSource={RelativeSource AncestorType=Button}}" Width="12" Height="12" Stretch="Uniform" VerticalAlignment="Center" Margin="0,0,6,0" />
-                        <TextBlock Text="Reset Fan Speed" VerticalAlignment="Center" />
+                    <StackPanel Grid.Column="0" VerticalAlignment="Center">
+                        <TextBlock Text="Fan Speed" FontSize="13" FontWeight="SemiBold" Foreground="{StaticResource TextPrimary}" />
+                        <TextBlock Text="{Binding FanRangeText}"
+                                   ToolTip="{Binding FanRangeToolTip}"
+                                   FontSize="11" Foreground="{StaticResource TextSecondary}" Margin="0,2,0,0" TextTrimming="CharacterEllipsis" />
                     </StackPanel>
-                </Button>
+
+                    <!-- Maximum and Ticks come before Value, so the bound position is never clipped
+                         to the default range before the real one arrives. -->
+                    <Slider Grid.Column="1"
+                            Minimum="0"
+                            Maximum="{Binding FanSliderMaximumRpm}"
+                            Ticks="{Binding FanSliderTicks}"
+                            IsSnapToTickEnabled="True"
+                            Value="{Binding ManualSliderRpm, Mode=TwoWay}"
+                            VerticalAlignment="Center"
+                            Margin="12,0,12,0" />
+
+                    <!-- The requested speed, and the acoustic cap that goes with it. -->
+                    <StackPanel Grid.Column="2" VerticalAlignment="Center" HorizontalAlignment="Right" Margin="0,0,14,0">
+                        <TextBlock Text="{Binding ManualSliderRpmFormatted}"
+                                   FontSize="13"
+                                   FontWeight="SemiBold"
+                                   Foreground="{StaticResource AccentBlue}"
+                                   HorizontalAlignment="Right" />
+                        <TextBlock Text="{Binding ManualSliderCeilingText}" ToolTip="{Binding ManualSliderCeilingText}" FontSize="10" Foreground="{StaticResource TextTertiary}" HorizontalAlignment="Right" TextTrimming="CharacterEllipsis">
+                            <TextBlock.Style>
+                                <Style TargetType="TextBlock">
+                                    <Style.Triggers>
+                                        <Trigger Property="Text" Value="">
+                                            <Setter Property="Visibility" Value="Collapsed" />
+                                        </Trigger>
+                                    </Style.Triggers>
+                                </Style>
+                            </TextBlock.Style>
+                        </TextBlock>
+                    </StackPanel>
+
+                    <!-- Apply RPM Button (Primary) -->
+                    <Button Grid.Column="3"
+                            Style="{StaticResource PrimaryActionButton}"
+                            Content="Apply RPM"
+                            Command="{Binding ApplyManualRpmCommand}"
+                            VerticalAlignment="Center"
+                            Margin="0,0,8,0" />
+
+                    <!-- Reset Only Fan Speed Button (Secondary) -->
+                    <Button Grid.Column="4"
+                            Style="{StaticResource SecondaryButton}"
+                            Command="{Binding ResetFanOnlyCommand}"
+                            ToolTip="Return the fan to automatic control. The power mode is not changed."
+                            VerticalAlignment="Center">
+                        <StackPanel Orientation="Horizontal">
+                            <Path Data="{StaticResource ResetGeometry}" Fill="{Binding Path=Foreground, RelativeSource={RelativeSource AncestorType=Button}}" Width="12" Height="12" Stretch="Uniform" VerticalAlignment="Center" Margin="0,0,6,0" />
+                            <TextBlock Text="Reset Fan Speed" VerticalAlignment="Center" />
+                        </StackPanel>
+                    </Button>
+                </Grid>
+
+                <!-- No fan the app can drive: say why instead of offering a slider that does nothing. -->
+                <Grid Visibility="{Binding IsFanControlUnavailable, Converter={StaticResource BoolToVisibility}}">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="Auto" />
+                        <ColumnDefinition Width="*" />
+                    </Grid.ColumnDefinitions>
+
+                    <Path Grid.Column="0" Data="{StaticResource FanGeometry}" Fill="{StaticResource TextTertiary}" Width="16" Height="16" Stretch="Uniform" VerticalAlignment="Center" Margin="0,0,12,0" />
+                    <StackPanel Grid.Column="1" VerticalAlignment="Center">
+                        <TextBlock Text="Fan Speed" FontSize="13" FontWeight="SemiBold" Foreground="{StaticResource TextPrimary}" />
+                        <TextBlock Text="{Binding FanControlUnavailableText}" FontSize="11" Foreground="{StaticResource TextSecondary}" Margin="0,2,0,0" TextWrapping="Wrap" />
+                    </StackPanel>
+                </Grid>
             </Grid>
         </Border>
 
@@ -278,7 +356,7 @@
 
                 <StackPanel Grid.Column="0" VerticalAlignment="Center">
                     <TextBlock Text="Stock OEM Settings Baseline" FontSize="13" FontWeight="SemiBold" Foreground="{StaticResource TextPrimary}" />
-                    <TextBlock Text="Restore Surface power overlays, processor limits, and automatic SAM fan curve back to factory defaults." FontSize="11" Foreground="{StaticResource TextSecondary}" Margin="0,2,0,0" />
+                    <TextBlock Text="{Binding StockResetDescription}" FontSize="11" Foreground="{StaticResource TextSecondary}" Margin="0,2,0,0" />
                 </StackPanel>
 
                 <Button Grid.Column="1"

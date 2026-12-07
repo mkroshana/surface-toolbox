@@ -5,10 +5,15 @@
     This script reads any saved baseline backup created by Surface Toolbox, or applies
     the standard Microsoft Surface defaults:
       - Windows 11 Power Slider Overlay: Recommended / Balanced (00000000-0000-0000-0000-000000000000)
-      - Direct SAM Fan RPM Override: 0 RPM (Auto) & Profile 2 (when running as Administrator)
-      - Surface Overlay Power Setting: 1 (Balanced AC), 2 (Balanced DC)
+      - Direct SAM fan overrides: cleared on every fan the device reports, and profile 2
+        (when running as Administrator; a device without fans is sent nothing)
+      - Surface Overlay Power Setting: 1 (Balanced AC), 2 (Balanced DC), on devices that have it
       - Processor Max Throttle: 100% (AC & DC)
 #>
+
+# Run independently of any caller's ErrorActionPreference (e.g., build.ps1 sets Stop) so
+# powercfg 2>&1 probing does not abort the restore under Windows PowerShell 5.1.
+$ErrorActionPreference = 'Continue'
 
 Write-Host "==========================================================" -ForegroundColor Cyan
 Write-Host "   Surface Toolbox - Stock Settings Restore Utility   " -ForegroundColor White
@@ -82,18 +87,6 @@ using System.Runtime.InteropServices;
 
 public static class SurfaceNativeRestore
 {
-    private const uint GENERIC_READ = 0x80000000;
-    private const uint GENERIC_WRITE = 0x40000000;
-    private const uint FILE_SHARE_READ = 0x00000001;
-    private const uint FILE_SHARE_WRITE = 0x00000002;
-    private const uint OPEN_EXISTING = 3;
-    private const uint IOCTL_SSH_SEND_COMMAND_TO_TARGET = 0x04001C48;
-    private const uint CM_GET_DEVICE_INTERFACE_LIST_PRESENT = 0x00000000;
-    private const uint CR_SUCCESS = 0x00000000;
-
-    public static readonly Guid GUID_DEVINTERFACE_SURFACE_SERIAL_HUB = new Guid("99bbc337-05d6-4819-b648-39589febb93e");
-    private const string FallbackSshPath = @"\\?\ACPI#MSHW0084#2&daba3ff&0#{99bbc337-05d6-4819-b648-39589febb93e}";
-
     [DllImport("powrprof.dll", EntryPoint = "PowerSetActiveOverlayScheme", SetLastError = true)]
     private static extern uint PowerSetActiveOverlaySchemeNative(ref Guid OverlaySchemeGuid);
 
@@ -119,90 +112,6 @@ public static class SurfaceNativeRestore
         try { return PowerSetUserConfiguredDCPowerMode(ref mode); }
         catch (EntryPointNotFoundException) { return 50; }
     }
-
-    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
-    public static extern IntPtr CreateFileW(string lpFileName, uint dwDesiredAccess, uint dwShareMode, IntPtr lpSecurityAttributes, uint dwCreationDisposition, uint dwFlagsAndAttributes, IntPtr hTemplateFile);
-
-    [DllImport("kernel32.dll", SetLastError = true)]
-    public static extern bool DeviceIoControl(IntPtr hDevice, uint dwIoControlCode, byte[] lpInBuffer, uint nInBufferSize, byte[] lpOutBuffer, uint nOutBufferSize, out uint lpBytesReturned, IntPtr lpOverlapped);
-
-    [DllImport("kernel32.dll", SetLastError = true)]
-    public static extern bool CloseHandle(IntPtr hObject);
-
-    [DllImport("CfgMgr32.dll", CharSet = CharSet.Unicode)]
-    private static extern uint CM_Get_Device_Interface_List_SizeW(out uint pulLen, ref Guid InterfaceClassGuid, string pDeviceID, uint ulFlags);
-
-    [DllImport("CfgMgr32.dll", CharSet = CharSet.Unicode)]
-    private static extern uint CM_Get_Device_Interface_ListW(ref Guid InterfaceClassGuid, string pDeviceID, [Out] char[] Buffer, uint BufferLen, uint ulFlags);
-
-    private static string ResolveSshDevicePath()
-    {
-        try
-        {
-            Guid guid = GUID_DEVINTERFACE_SURFACE_SERIAL_HUB;
-            uint len;
-            if (CM_Get_Device_Interface_List_SizeW(out len, ref guid, null, CM_GET_DEVICE_INTERFACE_LIST_PRESENT) == CR_SUCCESS && len > 1)
-            {
-                char[] buf = new char[len];
-                if (CM_Get_Device_Interface_ListW(ref guid, null, buf, len, CM_GET_DEVICE_INTERFACE_LIST_PRESENT) == CR_SUCCESS)
-                {
-                    string multiSz = new string(buf);
-                    string[] entries = multiSz.Split(new char[] { '\0' }, StringSplitOptions.RemoveEmptyEntries);
-                    foreach (string entry in entries)
-                    {
-                        if (entry.IndexOf("MSHW0084", StringComparison.OrdinalIgnoreCase) >= 0)
-                        {
-                            return entry;
-                        }
-                    }
-                    if (entries.Length > 0)
-                    {
-                        return entries[0];
-                    }
-                }
-            }
-        }
-        catch
-        {
-        }
-        return null;
-    }
-
-    private static IntPtr OpenSshDevice()
-    {
-        string resolved = ResolveSshDevicePath();
-        if (!string.IsNullOrEmpty(resolved))
-        {
-            IntPtr hResolved = CreateFileW(resolved, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, IntPtr.Zero, OPEN_EXISTING, 0, IntPtr.Zero);
-            if (hResolved != IntPtr.Zero && hResolved != new IntPtr(-1))
-            {
-                return hResolved;
-            }
-        }
-        return CreateFileW(FallbackSshPath, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, IntPtr.Zero, OPEN_EXISTING, 0, IntPtr.Zero);
-    }
-
-    public static bool ResetSamFan()
-    {
-        IntPtr h = OpenSshDevice();
-        if (h == IntPtr.Zero || h == new IntPtr(-1)) return false;
-        try
-        {
-            uint ret;
-            // Clear minimum RPM floor (CID 0x0B = 0), clear acoustic SPL ceiling (CID 0x0C = 0.0f), and set Balanced profile (CID 0x0E = 2)
-            byte[] rpmZero = { 0x05, 0x01, 0x01, 0x00, 0x0B, 0x02, 0x00, 0x00, 0x00 };
-            byte[] splZero = { 0x05, 0x01, 0x01, 0x00, 0x0C, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00 };
-            byte[] profTwo = { 0x05, 0x01, 0x01, 0x00, 0x0E, 0x01, 0x00, 0x02 };
-            bool ok1 = DeviceIoControl(h, IOCTL_SSH_SEND_COMMAND_TO_TARGET, rpmZero, (uint)rpmZero.Length, null, 0, out ret, IntPtr.Zero);
-            bool ok2 = DeviceIoControl(h, IOCTL_SSH_SEND_COMMAND_TO_TARGET, splZero, (uint)splZero.Length, null, 0, out ret, IntPtr.Zero);
-            bool ok3 = DeviceIoControl(h, IOCTL_SSH_SEND_COMMAND_TO_TARGET, profTwo, (uint)profTwo.Length, null, 0, out ret, IntPtr.Zero);
-            return ok1 && ok2 && ok3;
-        }
-        finally
-        {
-            CloseHandle(h);
-        }
-    }
 }
 "@
 
@@ -210,9 +119,29 @@ if (-not ("SurfaceNativeRestore" -as [type])) {
     Add-Type -TypeDefinition $nativeCode
 }
 
-Write-Host "[*] Applying Surface Overlay Power Setting (AC: $overlayAc, DC: $overlayDc)..." -ForegroundColor Gray
-powercfg /setacvalueindex $activeSchemeGuid $subgroup $setting $overlayAc
-powercfg /setdcvalueindex $activeSchemeGuid $subgroup $setting $overlayDc
+# Clears SAM fan overrides on every fan the device reports ([SurfaceSamFanReset]).
+$samHelperLoaded = $false
+try {
+    . (Join-Path $PSScriptRoot "sam_fan_reset.ps1")
+    $samHelperLoaded = ("SurfaceSamFanReset" -as [type]) -ne $null
+} catch {
+    Write-Host "[WARN] Could not compile the SAM fan reset helper ($($_.Exception.Message)); continuing with power-plan restore." -ForegroundColor Yellow
+}
+
+# Not every Surface has the legacy Surface overlay power setting; where it is missing, writing it
+# would only fail, so it is skipped rather than stopping the restore.
+$null = & powercfg /query $activeSchemeGuid $subgroup $setting 2>&1
+if ($LASTEXITCODE -eq 0) {
+    Write-Host "[*] Applying Surface Overlay Power Setting (AC: $overlayAc, DC: $overlayDc)..." -ForegroundColor Gray
+    $null = & powercfg /setacvalueindex $activeSchemeGuid $subgroup $setting $overlayAc 2>&1
+    $acOverlayExit = $LASTEXITCODE
+    $null = & powercfg /setdcvalueindex $activeSchemeGuid $subgroup $setting $overlayDc 2>&1
+    if ($acOverlayExit -ne 0 -or $LASTEXITCODE -ne 0) {
+        Write-Host "[WARN] The Surface Overlay Power Setting could not be written; continuing with the rest of the restore." -ForegroundColor Yellow
+    }
+} else {
+    Write-Host "[*] This device has no Surface Overlay Power Setting; leaving it alone." -ForegroundColor Gray
+}
 
 Write-Host "[*] Applying Processor Max Throttle (AC: $throttleAc%, DC: $throttleDc%)..." -ForegroundColor Gray
 powercfg /setacvalueindex $activeSchemeGuid $procSub $procMax $throttleAc
@@ -253,19 +182,44 @@ if ($acRet -eq 50 -or $dcRet -eq 50) {
     Write-Host "[WARN] Per-source overlay restore returned AC=$acRet, DC=$dcRet." -ForegroundColor Yellow
 }
 
-$samResetOk = [SurfaceNativeRestore]::ResetSamFan()
-if ($samResetOk) {
-    Write-Host "[OK] Reset Surface SAM Fan to 0 RPM (Auto), cleared SPL ceiling, and restored Balanced profile." -ForegroundColor Green
-    # Remove any pending session baseline only once SAM is also clean; otherwise keep the recovery
-    # marker so the next elevated app launch clears any leftover fan override on startup.
-    $sessionBaselineFile = "$env:LOCALAPPDATA\SurfaceToolbox\session_baseline.json"
-    if (Test-Path $sessionBaselineFile) {
-        Remove-Item $sessionBaselineFile -Force -ErrorAction SilentlyContinue
+if ($samHelperLoaded) {
+    $samReset = [SurfaceSamFanReset]::ClearAllFans($true)
+    $fanCountText = if ($samReset.DetectedFanCount -ge 0) { "$($samReset.DetectedFanCount)" } else { "not reported" }
+    switch ($samReset.Status) {
+        "Cleared" {
+            Write-Host "[OK] Reset the SAM fan overrides on $($samReset.FansCleared) of $($samReset.FansAttempted) fan(s) (fan count: $fanCountText): 0 RPM floor (Auto), matching ceiling cleared, Balanced profile." -ForegroundColor Green
+        }
+        "NoFans" {
+            Write-Host "[OK] The SAM reports no fans on this device; there was no fan override to clear." -ForegroundColor Green
+        }
+        "Partial" {
+            Write-Host "[WARN] Cleared the SAM fan overrides on only $($samReset.FansCleared) of $($samReset.FansAttempted) fan(s) (fan count: $fanCountText). The next elevated app start clears the rest." -ForegroundColor Yellow
+        }
+        "Failed" {
+            Write-Host "[WARN] The SAM did not accept the fan reset on any of $($samReset.FansAttempted) fan(s) (fan count: $fanCountText). The next elevated app start clears any leftover override." -ForegroundColor Yellow
+        }
+        default {
+            Write-Host "[WARN] Could not open the Surface SAM controller to reset fan overrides. Run this script as Administrator if a manual fan speed was active." -ForegroundColor Yellow
+        }
+    }
+
+    # Remove any pending session baseline only once the SAM is clean (or has no fans); otherwise keep
+    # the recovery marker so the next elevated app launch clears any leftover fan override on startup.
+    if ($samReset.Status -eq "Cleared" -or $samReset.Status -eq "NoFans") {
+        $sessionBaselineFile = "$env:LOCALAPPDATA\SurfaceToolbox\session_baseline.json"
+        if (Test-Path $sessionBaselineFile) {
+            Remove-Item $sessionBaselineFile -Force -ErrorAction SilentlyContinue
+        }
+    }
+
+    Write-Host ""
+    if ($samReset.Status -eq "Cleared" -or $samReset.Status -eq "NoFans") {
+        Write-Host "[OK] Successfully restored Surface power and overlay settings to OEM stock defaults!" -ForegroundColor Green
+    } else {
+        Write-Host "[WARN] Restored Windows power settings, but SAM fan reset status was '$($samReset.Status)'." -ForegroundColor Yellow
     }
 } else {
-    Write-Host "[WARN] Could not open Surface SAM controller (MSHW0084) to reset fan override. Run this script as Administrator if a manual fan speed was active." -ForegroundColor Yellow
+    Write-Host ""
+    Write-Host "[WARN] Restored Windows power settings, but the SAM fan reset helper could not load." -ForegroundColor Yellow
 }
-
-Write-Host ""
-Write-Host "[OK] Successfully restored Surface power and overlay settings to OEM stock defaults!" -ForegroundColor Green
 Write-Host "==========================================================" -ForegroundColor Cyan

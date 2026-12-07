@@ -11,24 +11,57 @@ $ErrorActionPreference = "Stop"
 $scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 
 function Resolve-DotNet {
-    $dotnetLocalDir = "$env:LOCALAPPDATA\Microsoft\dotnet"
-    $dotnetSystemDir = "C:\Program Files\dotnet"
-
-    if (Test-Path (Join-Path $dotnetLocalDir "dotnet.exe")) {
-        $env:DOTNET_ROOT = $dotnetLocalDir
-        if ($env:PATH -notlike "*$dotnetLocalDir*") {
-            $env:PATH = "$dotnetLocalDir;$env:PATH"
-        }
-        return (Join-Path $dotnetLocalDir "dotnet.exe")
-    } elseif (Test-Path (Join-Path $dotnetSystemDir "dotnet.exe")) {
-        $env:DOTNET_ROOT = $dotnetSystemDir
-        if ($env:PATH -notlike "*$dotnetSystemDir*") {
-            $env:PATH = "$dotnetSystemDir;$env:PATH"
-        }
-        return (Join-Path $dotnetSystemDir "dotnet.exe")
-    } else {
-        return "dotnet"
+    # A dotnet.exe can have runtimes only (no SDK), so the first one that lists an SDK is used:
+    # the user-local install, then Program Files, then whatever is on the PATH.
+    $candidates = @()
+    foreach ($path in @(
+            (Join-Path $env:LOCALAPPDATA "Microsoft\dotnet\dotnet.exe"),
+            (Join-Path $env:ProgramFiles "dotnet\dotnet.exe"))) {
+        if ((Test-Path $path) -and ($candidates -notcontains $path)) { $candidates += $path }
     }
+    $onPath = Get-Command dotnet -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($onPath -and ($candidates -notcontains $onPath.Source)) { $candidates += $onPath.Source }
+
+    foreach ($candidate in $candidates) {
+        # dotnet writes to the error stream when it has no SDK, which must not stop this script.
+        $ErrorActionPreference = "Continue"
+        $sdks = @(& $candidate --list-sdks 2>$null | Where-Object { "$_".Trim() })
+        $listExitCode = $LASTEXITCODE
+        $ErrorActionPreference = "Stop"
+
+        if ($listExitCode -eq 0 -and $sdks.Count -gt 0) {
+            $dotnetDir = Split-Path -Parent $candidate
+            $env:DOTNET_ROOT = $dotnetDir
+            if ($env:PATH -notlike "*$dotnetDir*") {
+                $env:PATH = "$dotnetDir;$env:PATH"
+            }
+            return $candidate
+        }
+        Write-Host "[*] Skipping $candidate (no .NET SDK installed there)." -ForegroundColor Gray
+    }
+
+    return $null
+}
+
+# The architecture of Windows itself, read from the registry so that an emulated (x64 on ARM64)
+# PowerShell still sees the real one.
+function Get-OsArchitecture {
+    try {
+        $value = (Get-ItemProperty -Path "HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Environment" -Name PROCESSOR_ARCHITECTURE -ErrorAction Stop).PROCESSOR_ARCHITECTURE
+        if ($value) { return "$value".Trim() }
+    } catch { }
+    return "$env:PROCESSOR_ARCHITECTURE"
+}
+
+# The runtime identifier the SDK builds for (win-x64, win-arm64), from dotnet --info.
+function Get-SdkRid([string]$dotnetExe) {
+    $ErrorActionPreference = "Continue"
+    $info = & $dotnetExe --info 2>$null
+    $ErrorActionPreference = "Stop"
+    foreach ($line in @($info)) {
+        if ("$line" -match '^\s*RID:\s*(\S+)') { return $Matches[1] }
+    }
+    return $null
 }
 
 function Stop-RunningSurfaceToolbox {
@@ -94,57 +127,34 @@ if ($Pull) {
 
 if (Get-Process -Name "SurfaceToolbox" -ErrorAction SilentlyContinue) {
     Stop-RunningSurfaceToolbox
-    # Because Stop-Process skips OnExit, clear any active SAM fan floor (0x0B) and SPL ceiling (0x0C) right away.
+    # Because Stop-Process skips OnExit, clear any active SAM fan floor and ceiling right away, on
+    # every fan the device reports. Loaded only now, after -Pull, so it is the pulled copy.
     try {
-        if (-not ("BuildSamReset" -as [type])) {
-            Add-Type -TypeDefinition @"
-using System;
-using System.Runtime.InteropServices;
-public static class BuildSamReset {
-    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
-    private static extern IntPtr CreateFileW(string p, uint a, uint s, IntPtr sa, uint c, uint f, IntPtr t);
-    [DllImport("kernel32.dll", SetLastError = true)]
-    private static extern bool DeviceIoControl(IntPtr h, uint code, byte[] inB, uint inL, byte[] outB, uint outL, out uint ret, IntPtr ov);
-    [DllImport("kernel32.dll", SetLastError = true)]
-    private static extern bool CloseHandle(IntPtr h);
-    [DllImport("CfgMgr32.dll", CharSet = CharSet.Unicode)]
-    private static extern uint CM_Get_Device_Interface_List_SizeW(out uint l, ref Guid g, string d, uint f);
-    [DllImport("CfgMgr32.dll", CharSet = CharSet.Unicode)]
-    private static extern uint CM_Get_Device_Interface_ListW(ref Guid g, string d, [Out] char[] b, uint l, uint f);
-    public static void ClearFanOverrides() {
-        string path = @"\\?\ACPI#MSHW0084#2&daba3ff&0#{99bbc337-05d6-4819-b648-39589febb93e}";
-        Guid g = new Guid("99bbc337-05d6-4819-b648-39589febb93e");
-        uint len;
-        if (CM_Get_Device_Interface_List_SizeW(out len, ref g, null, 0) == 0 && len > 1) {
-            char[] buf = new char[len];
-            if (CM_Get_Device_Interface_ListW(ref g, null, buf, len, 0) == 0) {
-                foreach (string e in new string(buf).Split(new[] { '\0' }, StringSplitOptions.RemoveEmptyEntries)) {
-                    if (e.IndexOf("MSHW0084", StringComparison.OrdinalIgnoreCase) >= 0) { path = e; break; }
-                }
-            }
-        }
-        IntPtr h = CreateFileW(path, 0xC0000000u, 3u, IntPtr.Zero, 3u, 0u, IntPtr.Zero);
-        if (h == IntPtr.Zero || h == new IntPtr(-1)) return;
-        try {
-            uint ret;
-            byte[] floor0 = { 0x05, 0x01, 0x01, 0x00, 0x0B, 0x02, 0x00, 0x00, 0x00 };
-            byte[] ceil0  = { 0x05, 0x01, 0x01, 0x00, 0x0C, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00 };
-            DeviceIoControl(h, 0x04001C48u, floor0, (uint)floor0.Length, null, 0u, out ret, IntPtr.Zero);
-            DeviceIoControl(h, 0x04001C48u, ceil0, (uint)ceil0.Length, null, 0u, out ret, IntPtr.Zero);
-        } finally { CloseHandle(h); }
+        . (Join-Path $scriptDir "scripts\sam_fan_reset.ps1")
+        $samReset = [SurfaceSamFanReset]::ClearAllFans($false)
+        Write-Host "[*] SAM fan overrides: $samReset" -ForegroundColor Gray
+    } catch {
+        Write-Host "[WARN] Could not clear SAM fan overrides: $($_.Exception.Message)" -ForegroundColor Yellow
     }
 }
-"@
-        }
-        [BuildSamReset]::ClearFanOverrides()
-    } catch { }
-}
 
-# Locate dotnet CLI with SDK
+# Locate a dotnet CLI that has an SDK
 $dotnetExe = Resolve-DotNet
+if (-not $dotnetExe) {
+    Write-Error "No .NET SDK was found (checked $env:LOCALAPPDATA\Microsoft\dotnet, $env:ProgramFiles\dotnet and the PATH; a dotnet with runtimes only cannot build). Install the .NET 8 SDK for this device's architecture (Arm64 on Snapdragon Surfaces) and run this script again."
+    exit 1
+}
 
 Write-Host "[*] Using dotnet: $dotnetExe" -ForegroundColor Gray
 & $dotnetExe --version
+
+# An x64 SDK on ARM64 Windows still builds, but the app then runs under x64 emulation.
+$osArch = Get-OsArchitecture
+$sdkRid = Get-SdkRid $dotnetExe
+Write-Host "[*] Windows architecture: $osArch; SDK runtime identifier: $(if ($sdkRid) { $sdkRid } else { 'unknown' })" -ForegroundColor Gray
+if ($osArch -eq "ARM64" -and $sdkRid -and $sdkRid -notlike "*arm64*") {
+    Write-Warning "This is ARM64 Windows but the .NET SDK in use builds for $sdkRid, so SurfaceToolbox.exe will run under x64 emulation. Install the Arm64 .NET 8 SDK for a native ARM64 build."
+}
 
 $slnPath = Join-Path $scriptDir "src\SurfaceToolbox.sln"
 Write-Host "[*] Building Solution ($Configuration): $slnPath..." -ForegroundColor Cyan

@@ -12,9 +12,10 @@ using Point = System.Windows.Point;
 namespace SurfaceToolbox.UI.Controls
 {
     /// <summary>
-    /// A small line chart: one series, three labelled grid lines (lowest, middle, highest), and
-    /// nothing else. The vertical range follows the data, but never gets narrower than
-    /// <see cref="MinimumRange"/>, so sensor noise on a steady value is not blown up into drama.
+    /// A small line chart: one series (and an optional second one on the same axis), three
+    /// labelled grid lines (lowest, middle, highest), and nothing else. The vertical range follows
+    /// the data, but never gets narrower than <see cref="MinimumRange"/>, so sensor noise on a
+    /// steady value is not blown up into drama.
     /// </summary>
     public class LineChart : FrameworkElement
     {
@@ -27,6 +28,14 @@ namespace SurfaceToolbox.UI.Controls
 
         public static readonly DependencyProperty StrokeProperty = DependencyProperty.Register(
             nameof(Stroke), typeof(Brush), typeof(LineChart),
+            new FrameworkPropertyMetadata(Brushes.White, FrameworkPropertyMetadataOptions.AffectsRender));
+
+        public static readonly DependencyProperty SecondaryValuesProperty = DependencyProperty.Register(
+            nameof(SecondaryValues), typeof(IReadOnlyList<double>), typeof(LineChart),
+            new FrameworkPropertyMetadata(null, FrameworkPropertyMetadataOptions.AffectsRender));
+
+        public static readonly DependencyProperty SecondaryStrokeProperty = DependencyProperty.Register(
+            nameof(SecondaryStroke), typeof(Brush), typeof(LineChart),
             new FrameworkPropertyMetadata(Brushes.White, FrameworkPropertyMetadataOptions.AffectsRender));
 
         public static readonly DependencyProperty GridBrushProperty = DependencyProperty.Register(
@@ -56,6 +65,22 @@ namespace SurfaceToolbox.UI.Controls
         {
             get => (Brush)GetValue(StrokeProperty);
             set => SetValue(StrokeProperty, value);
+        }
+
+        /// <summary>
+        /// A second series drawn over the first on the same axis (fan 2 next to fan 1), oldest first.
+        /// Null or empty draws the chart exactly as with one series.
+        /// </summary>
+        public IReadOnlyList<double>? SecondaryValues
+        {
+            get => (IReadOnlyList<double>?)GetValue(SecondaryValuesProperty);
+            set => SetValue(SecondaryValuesProperty, value);
+        }
+
+        public Brush SecondaryStroke
+        {
+            get => (Brush)GetValue(SecondaryStrokeProperty);
+            set => SetValue(SecondaryStrokeProperty, value);
         }
 
         public Brush GridBrush
@@ -107,8 +132,17 @@ namespace SurfaceToolbox.UI.Controls
                 return;
             }
 
+            // The second series shares the axis, so the range covers both.
+            var secondary = SecondaryValues?.Where(double.IsFinite).ToList();
+
             double min = values.Min();
             double max = values.Max();
+            if (secondary is { Count: > 0 })
+            {
+                min = Math.Min(min, secondary.Min());
+                max = Math.Max(max, secondary.Max());
+            }
+
             double minimumRange = MinimumRange > 0 ? MinimumRange : 1.0;
             if (max - min < minimumRange)
             {
@@ -142,9 +176,17 @@ namespace SurfaceToolbox.UI.Controls
 
             double ToY(double value) => bottom - (value - min) / (max - min) * (bottom - top);
 
+            DrawSeries(dc, values, Stroke, left, right, ToY);
+            if (secondary is { Count: > 0 })
+                DrawSeries(dc, secondary, SecondaryStroke, left, right, ToY);
+        }
+
+        // One series across the plot: a dot for a single reading, otherwise a line.
+        private static void DrawSeries(DrawingContext dc, List<double> values, Brush stroke, double left, double right, Func<double, double> toY)
+        {
             if (values.Count == 1)
             {
-                dc.DrawEllipse(Stroke, null, new Point(right, ToY(values[0])), 2, 2);
+                dc.DrawEllipse(stroke, null, new Point(right, toY(values[0])), 2, 2);
                 return;
             }
 
@@ -152,13 +194,13 @@ namespace SurfaceToolbox.UI.Controls
             using (StreamGeometryContext context = geometry.Open())
             {
                 double step = (right - left) / (values.Count - 1);
-                context.BeginFigure(new Point(left, ToY(values[0])), false, false);
+                context.BeginFigure(new Point(left, toY(values[0])), false, false);
                 for (int i = 1; i < values.Count; i++)
-                    context.LineTo(new Point(left + i * step, ToY(values[i])), true, true);
+                    context.LineTo(new Point(left + i * step, toY(values[i])), true, true);
             }
             geometry.Freeze();
 
-            var linePen = new Pen(Stroke, 1.6) { LineJoin = PenLineJoin.Round };
+            var linePen = new Pen(stroke, 1.6) { LineJoin = PenLineJoin.Round };
             linePen.Freeze();
             dc.DrawGeometry(null, linePen, geometry);
         }

@@ -1,6 +1,6 @@
 # Surface Toolbox
 
-A native Windows 11 toolbox for Microsoft Surface devices (engineered and verified on **Surface Pro 9**): fan and power control, battery, display, history, device information and diagnostics. The fan and power side combines direct **Surface System Aggregator Module (SAM)** serial hub commands (`TC_FAN = 0x05`), **Surface System Management Framework (SMF Core)** real-time channel queries, and **Windows 11 Modern Standby Power Overlays**.
+A native Windows 11 toolbox for Microsoft Surface devices (engineered and verified on **Surface Pro 9**): fan and power control, battery, display, history, device information and diagnostics. The fan and power side combines direct **Surface System Aggregator Module (SAM)** serial hub commands (`TC_FAN = 0x05`), **Surface System Management Framework (SMF Core)** real-time channel queries, and **Windows 11 Modern Standby Power Overlays**. What it offers on other Surface models is decided by probing their hardware, not by the model name; see the [Device Support Matrix](#device-support-matrix).
 
 Formerly **Surface Fan Control**. The first time this version runs it moves its data folder from `%LOCALAPPDATA%\SurfaceFanControl` to `%LOCALAPPDATA%\SurfaceToolbox`, so the stock settings backup is kept, and it re-registers a sign-in task left under the old name.
 
@@ -8,13 +8,40 @@ Each sidebar entry is one page:
 
 | Page | What It Does | Changes Anything? |
 | :--- | :--- | :--- |
-| **Thermal & Power** | Live temperatures, fan speed and power limits; power mode per power source (plugged in / on battery); fan speed request; reset to stock | Yes: power mode and fan speed |
-| **Battery** | Charge, health against design capacity, cycle count, power flow, time estimate | No |
+| **Thermal & Power** | Live temperatures, every fan's speed and power limits; power mode per power source (plugged in / on battery); fan speed request; reset to stock | Yes: power mode and fan speed |
+| **Battery** | Charge, health against design capacity, cycle count, power flow, time estimate; each battery on its own where there are two | No |
 | **Display** | Refresh rate and brightness of the built-in display | Yes: refresh rate and brightness |
-| **History** | Charts of peak temperature, fan speed and CPU load for the last 5, 15 or 60 minutes; CSV export. Kept in memory only | No |
+| **History** | Charts of peak temperature, fan speed (both fans on two-fan models) and CPU load for the last 5, 15 or 60 minutes; CSV export. Kept in memory only | No |
 | **Device** | Model, Windows build, UEFI and firmware component versions, SSD health. No serial numbers | No |
 | **Diagnostics** | Creates and opens Windows' own battery report and sleep study | No |
 | **Settings** | Start with Windows, in the tray, through a Task Scheduler task | Yes: the sign-in task |
+
+---
+
+## Device Support Matrix
+
+Only the **Surface Pro 9** (Intel) has been tested on real hardware. Every other row describes what the capability probes (below) are built to handle based on firmware protocol assumptions; those paths are checked against simulated hardware in `scripts/test_device_matrix.ps1`, not on the devices themselves. Example model names reflect unverified architectural expectations rather than hardware tests.
+
+| Configuration (Example Models) | What the Probes Find | Fan Speed Control | Status |
+| :--- | :--- | :--- | :--- |
+| **Surface Pro 9** (Intel) | 1 fan (`CID 0x03` = 1), 26-byte linear dB(A) calibration (`3000–11000` hardware bounds), SMF `0x6F` dB(A) channel | RPM floor (`CID 0x0B`) + dB(A) ceiling (`CID 0x0C`), `2200–6000 RPM` | **Verified on hardware** |
+| Two-fan models (assumed e.g. Surface Laptop Studio 2) | 2 fans (`CID 0x03` >= 2), 38-byte calibration with a quadratic curve | One target sent to both fans, within the range both accept; each fan's speed shown and charted | Capability-driven; simulated only |
+| Fans with an SMF sones channel (assumed e.g. Surface Pro 11 / Laptop 7) | Sones channel (`0x72`) present and no dB(A) channel (`0x6F`) | RPM floor + sones ceiling (`CID 0x15`), rounded up so it never sits below the floor | Capability-driven; simulated only |
+| Fanless models (e.g. Surface Go, Surface Pro X) | SAM `CID 0x03` reports `0` | None: "Fanless" is shown, Power Mode is the only cooling control, and no fan command is ever sent | Capability-driven; simulated only |
+| Surfaces without a reachable SAM or SMF | No Serial Hub, no SMF Core | None: power modes only; power limits shown as N/A | Capability-driven; simulated only |
+
+On a device with a fan the app cannot drive (no direct SAM access, or firmware that takes no fan commands), the fan's speed is still shown, read from SMF where it reports one, and the Fan Speed bar says why there is no slider. ARM64 Surfaces need an Arm64 build to run natively; see [Prerequisites](#prerequisites).
+
+### How the App Adapts
+
+Four capability probes run when the app starts. A probe that found nothing conclusive is repeated, and a fan once found is never dropped for the rest of the session.
+
+1. **Fan count.** SAM `CID 0x03`, then a tachometer read (`CID 0x01`) of each reported fan. No fan instance beyond the reported count is ever addressed, because a read of an instance that does not exist stalls the SAM for about ten seconds. A count of `0` means fanless; a SAM that gives no count gets fan 1 tried alone, and failed probes remain `Inconclusive` (retried every 30 s, backing off to 5 min) so a transient hiccup never permanently disables fan control.
+2. **Fan calibration.** `CID 0x06` per fan: the fan's hardware max RPM and its acoustic curve, a linear dB(A) curve in the Surface Pro 9's 26-byte block, or a quadratic curve in a 38-byte block. The app enforces a fixed `2200 RPM` floor constant and caps the slider maximum at `min(6000, calibration.MaxRpm)` (2200–6000 RPM with 21 stops on the Surface Pro 9, or the narrowest range across all fans).
+3. **Ceiling channel.** Whether SMF has the fan's dB(A) channel (`0x6F`) or sones channel (`0x72`), read directly or through SMF's "does this domain exist" query. It picks how the acoustic ceiling that holds a fan down at its target is sent: dB(A) through `CID 0x0C`, sones through `CID 0x15`, or no ceiling at all (floor only) when no channel fits the calibration.
+4. **Fallbacks.** Without the SAM, fan 1's speed is read from SMF (`0x65`) and shown read-only. Without SMF too, the app is a power-mode tool. Power limits show as N/A where SMF reports none; the legacy Surface overlay power setting is written only where it exists; thermal zones get their Surface Pro 9 names only on a Surface Pro 9; and every battery device is read, with two batteries shown combined and one by one.
+
+The fan count also sets the rest of the app: the fan card shows one reading or one per fan (or "Fanless"), the History page draws fan 2 alongside fan 1 or hides the fan chart, the CSV export gets a `fan2_rpm` column (or an empty `fan_rpm`), and the tray's "Reset Fan Speed" entry appears only where there is a fan to reset.
 
 ---
 
@@ -43,23 +70,28 @@ Unlike standard PCs with SuperI/O PWM registers, modern Intel Surface devices (s
 | :--- | :--- | :--- | :--- | :--- |
 | `0` | `uint8` | `TargetCategory` (`TC`) | `0x05` | `TC_FAN` |
 | `1` | `uint8` | `TargetID` (`TID`) | `0x01` | SAM primary MCU |
-| `2` | `uint8` | `InstanceID` (`IID`) | `0x01` | Fan index (`0x01` = Fan 1, `0x02` = Fan 2, `0x03` = Fan 3) |
+| `2` | `uint8` | `InstanceID` (`IID`) | `0x01` | Fan index (`0x01` = Fan 1, `0x02` = Fan 2, ...), never beyond the count `CID 0x03` reports |
 | `3` | `uint8` | `HasResponse` | `0x00` or `0x01` | `0x01` if expecting response bytes in `lpOutBuffer`; `0x00` for write-only commands |
 | `4` | `uint8` | `CommandID` (`CID`) | See below | Fan command selector |
 | `5..6` | `uint16` | `PayloadLength` | `0..4` | Little-endian byte length of payload immediately following byte `6` |
 | `7..N` | `byte[]` | `Payload` | Variable | Command payload bytes |
 
-#### Verified `TC_FAN` (`0x05`) Commands
+#### `TC_FAN` (`0x05`) Commands
 
-| `CID` | Operation | `HasResponse` | Input Bytes (`Hex`) | Output Buffer | Driver Reference |
-| :--- | :--- | :--- | :--- | :--- | :--- |
-| `0x01` | **Read Live Tachometer RPM** | `0x01` | `05 01 01 01 01 00 00` (7B) | `2 bytes` (`uint16` live rotor RPM) | `SurfaceSystemTelemetryDriver.sys` (`RVA 0x8FD4`) |
-| `0x0B` | **Set Min Fan RPM (Floor)** | `0x00` | `05 01 01 00 0B 02 00 <lo> <hi>` (9B, `uint16` RPM; `0` = Auto) | `null` (`0B`) | `SurfaceSmfClient.sys` (`RVA 0x389D0`) |
-| `0x0C` | **Set Max Fan SPL (Ceiling, dB(A))** | `0x00` | `05 01 01 00 0C 04 00 <float32>` (11B; `0.0f` = clear ceiling) | `null` (`0B`) | `SurfaceSmfClient.sys` (`RVA 0x38720`) |
-| `0x0E` | **Set Fan Profile** | `0x00` | `05 01 01 00 0E 01 00 <uint8>` (8B; `2`=Balanced, `3`=Better, `4`=Best) | `null` (`0B`) | `SurfaceSmfClient.sys` (`RVA 0x38C74`) |
-| `0x0F` | **Set CS Fan Request** | `0x00` | `05 01 01 00 0F 01 00 <uint8>` (8B) | `null` (`0B`) | `SurfaceSmfClient.sys` (`RVA 0x384A8`) |
+| `CID` | Operation | `HasResponse` | Input Bytes (`Hex`) | Output Buffer | Status | Driver / Code Reference |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| `0x01` | **Read Live Tachometer RPM** | `0x01` | `05 01 01 01 01 00 00` (7B) | `2 bytes` (`uint16` live rotor RPM) | Verified on Pro 9 | `SurfaceSystemTelemetryDriver.sys` (`RVA 0x8FD4`) |
+| `0x03` | **Read Fan Count** | `0x01` | `05 01 01 01 03 00 00` (7B) | `1 byte` (`uint8` number of fans; `0` = fanless; above `4` is not trusted) | Probed on Pro 9 (`ret=1, 0x01`) | Capability probe (`SamFanFrames.GetFanCount`) |
+| `0x06` | **Read Fan Calibration** | `0x01` | `05 01 <IID> 01 06 00 00` (7B) | `26 bytes` linear (`MinRpm u16 @0x04`, `MaxRpm u16 @0x06`, `Slope f32 @0x0E`, `Intercept f32 @0x12`); `38 bytes` quadratic adds `B f32 @0x1A`, `C f32 @0x1E`, `A f32 @0x22` | 26B verified on Pro 9 (including 64B read buffer); 38B simulated only | Capability probe (`FanCalibration.TryParse`) |
+| `0x0B` | **Set Min Fan RPM (Floor)** | `0x00` | `05 01 01 00 0B 02 00 <lo> <hi>` (9B, `uint16` RPM; `0` = Auto) | `null` (`0B`) | Verified on Pro 9 | `SurfaceSmfClient.sys` (`RVA 0x389D0`) |
+| `0x0C` | **Set Max Fan SPL (Ceiling, dB(A))** | `0x00` | `05 01 01 00 0C 04 00 <float32>` (11B; `0.0f` = clear ceiling) | `null` (`0B`) | Verified on Pro 9 | `SurfaceSmfClient.sys` (`RVA 0x38720`) |
+| `0x0E` | **Set Fan Profile** | `0x00` | `05 01 01 00 0E 01 00 <uint8>` (8B; `2`=Balanced, `3`=Better, `4`=Best) | `null` (`0B`) | Verified on Pro 9 | `SurfaceSmfClient.sys` (`RVA 0x38C74`) |
+| `0x0F` | **Set CS Fan Request** | `0x00` | `05 01 01 00 0F 01 00 <uint8>` (8B) | `null` (`0B`) | Verified on Pro 9 | `SurfaceSmfClient.sys` (`RVA 0x384A8`) |
+| `0x15` | **Set Max Fan Sones (Ceiling, sones)** | `0x00` | `05 01 01 00 15 01 00 <uint8>` (8B; `0` = clear ceiling) | `null` (`0B`) | Simulated only | Sent only when SMF reports channel `0x72` |
 
-> **Hardware Behavior Note:** Manual fan targets (`2200–6000 RPM`) drive both the minimum RPM floor (`CID = 0x0B`) and the acoustic ceiling (`CID = 0x0C`, mapped via the EC's linear SPL-to-RPM calibration from `CID = 0x06`), refreshed every second on a dedicated keep-alive timer. `CID = 0x0C` caps the fan downward on both AC and battery down to the EC's `20%` PWM floor (`~2170 RPM`), and is automatically released (`0.0f`) by the thermal safety guardrail if peak temperature reaches `85 °C` (or `82 °C` while throttling). Both `0x0B = 0` and `0x0C = 0.0f` are cleared on fan reset, stock restore, app exit, session ending, or crash recovery.
+> **Verification status of the probe commands:** live read-only probes on **Surface Pro 9** verified `CID 0x03` (`IID=1` and `IID=0` both answered `ret=1, 0x01`), `CID 0x06` returning `26` bytes into a `64`-byte buffer (`Min=3000, Max=11000, Slope=181.67, Intercept=-586.45`), and SMF `SubCmd=2` (`DomainExistGet`) answering `val=1` on `0x6F` while `0x72` queries return failure (treated as unknown/unavailable). The `38`-byte quadratic calibration layout and `CID 0x15` (sones ceiling) have been exercised only against simulated hardware (`scripts/test_device_matrix.ps1`). Neither the app nor `scripts/sam_fan_reset.ps1` sends `CID 0x15` unless SMF reports channel `0x72`, so the Surface Pro 9 never receives `CID 0x15`.
+
+> **Hardware Behavior Note:** Manual fan targets (`2200–6000 RPM` on the Surface Pro 9) drive both the minimum RPM floor (`CID = 0x0B`) and the acoustic ceiling (`CID = 0x0C`, mapped via the EC's linear SPL-to-RPM calibration from `CID = 0x06`; `CID = 0x15` in whole sones, rounded up, on devices with the SMF sones channel), on every fan, refreshed every second on a dedicated keep-alive timer. `CID = 0x0C` caps the fan downward on both AC and battery down to the EC's `20%` PWM floor (`~2170 RPM`), and is automatically released (`0.0f`) by the thermal safety guardrail if peak temperature reaches `85 °C` (or `82 °C` while throttling). Both `0x0B = 0` and `0x0C = 0.0f` are cleared on fan reset, stock restore, app exit, session ending, or crash recovery.
 >
 > **Measured on Surface Pro 9:** from a dead stop (`0 RPM`, `< 39 °C`), `CID = 0x0B` spins the fan up after a ~4.5-second delay. Once the EC's own thermal control loop is active (`≥ 39 °C`), the firmware ignores upward `CID = 0x0B` requests while still honoring downward `CID = 0x0C` ceilings. The app compares the live tachometer with the requested RPM and reports when the EC is holding the fan under its own curve.
 
@@ -81,12 +113,13 @@ Unlike standard PCs with SuperI/O PWM registers, modern Intel Surface devices (s
 | Interface Name | Interface GUID | Channel ID | Meaning / Units |
 | :--- | :--- | :--- | :--- |
 | **Fan Interface** | `b620798f-6fb0-42ef-b9b3-d2370402e089` | `0x65` (`101`) | `O_FAN1_ACTIVE_RPM` (SMF computed target RPM) |
-| **Fan Interface** | `b620798f-6fb0-42ef-b9b3-d2370402e089` | `0x6F` (`111`) | `O_FAN1_MAX_SPL` (Acoustic limit) |
+| **Fan Interface** | `b620798f-6fb0-42ef-b9b3-d2370402e089` | `0x6F` (`111`) | `O_FAN1_MAX_SPL` (Acoustic limit). Its presence selects the dB(A) ceiling (`CID 0x0C`) |
+| **Fan Interface** | `b620798f-6fb0-42ef-b9b3-d2370402e089` | `0x72` (`114`) | Fan maximum sones (acoustic limit in sones). Probed on Surface Pro 9 where `DataGet`/`DomainExistGet` fail (treated as unavailable); where SMF exposes `0x72` without `0x6F`, the ceiling goes through `CID 0x15` |
 | **Fan Interface** | `b620798f-6fb0-42ef-b9b3-d2370402e089` | `0xC9` (`201`) | `O_FAN1_PROFILE` (`2` = Balanced/Quiet, `3` = Better Perf, `4` = Best Perf) |
 | **Fan Interface** | `b620798f-6fb0-42ef-b9b3-d2370402e089` | `0x12D` (`301`) | `O_FAN_CS_REQUEST` (`1` = Normal) |
 | **Power Limits** | `fb805e77-616e-4ea8-bac1-6859a6c2d4b1` | `0x01`, `0x02` | CPU `PL2` (`0x01`) and `PL1` (`0x02`) in milliwatts (`mW`) |
 | **Processor Power** | `049e36f2-906d-47f2-aca4-610552bfb1fa` | `0x01` | Live CPU Package Power (`0x01`) in milliwatts (`mW`, on-demand helper via `TryReadPackagePower`) |
-| **System Slider** | `87008365-ea3a-461c-b83d-6ac6e8db2f8a` | `0x01` | `I_SLIDER` state |
+| **System Slider** | `2dd6960f-1a04-4d04-b894-2b740387143b` | `0x01` | `I_SLIDER` state |
 
 ---
 
@@ -107,16 +140,23 @@ Calling `PowerSetActiveOverlayScheme(ref Guid overlayGuid)` immediately transiti
 
 ## Project Structure
 
-- `src/SurfaceToolbox.Core/Hardware/SurfaceSamClient.cs` — Direct `MSHW0084` (`0x04001C48`) fan RPM/profile control and `SMF Core` (`0x1FAA000C`) telemetry client.
+- `src/SurfaceToolbox.Core/Hardware/SurfaceSamClient.cs` — Direct `MSHW0084` (`0x04001C48`) fan RPM/profile control on every probed fan, the capability probe, and `SMF Core` (`0x1FAA000C`) telemetry client.
+- `src/SurfaceToolbox.Core/Hardware/SamFanCapabilities.cs` — What the probe found: fan count, each fan's calibration and ceiling transport (dB(A), sones or none), control support and cooling type; the ceiling to send for a target RPM.
+- `src/SurfaceToolbox.Core/Hardware/FanCalibration.cs` — Parses the `CID 0x06` calibration block (26-byte linear, 38-byte quadratic) and evaluates and inverts its curves.
+- `src/SurfaceToolbox.Core/Hardware/ISamTransport.cs` — The SAM/SMF transport the client talks through (tests pass in a fake one), `SamFanFrames` with the exact request bytes, and the Win32 `DeviceIoControl` transport.
+- `src/SurfaceToolbox.Core/Hardware/DeviceInterfaceEnumerator.cs` — `CfgMgr32` device-interface lists, shared by the SAM transport, the battery reader and device detection.
 - `src/SurfaceToolbox.Core/Hardware/NativePower.cs` — `powrprof.dll` P/Invoke declarations (`PowerGetEffectiveOverlayScheme`, `PowerSetActiveOverlayScheme`, legacy scheme APIs).
 - `src/SurfaceToolbox.Core/Hardware/SurfacePowerManager.cs` — Coordinates overlay switching, direct SAM fan commands, periodic RPM keep-alive, baseline backup (`%LOCALAPPDATA%\SurfaceToolbox\stock_settings_backup.json`), and, on disposal, restoration of the power settings as they were before the app changed them (`session_baseline.json` in the same folder, kept only while changes are outstanding) and `0 RPM` automatic fan control.
 - `src/SurfaceToolbox.Core/Hardware/SurfaceThermalMonitor.cs` — 1-second hardware polling loop reading ACPI thermal zones (`\_SB.TZ01`..`\_SB.TZ0B`), live SAM tachometer RPM, SMF fan profile, and `PL1`/`PL2` wattages.
-- `src/SurfaceToolbox.Core/Hardware/SurfaceBatteryClient.cs` — Battery readings through the standard Windows battery driver interface (`IOCTL_BATTERY_QUERY_*`). Used instead of the `root\WMI` battery classes because `BatteryStaticData`, the only WMI source of design capacity, fails on the Surface Pro 9.
+- `src/SurfaceToolbox.Core/Hardware/SurfaceBatteryClient.cs` — Battery readings through the standard Windows battery driver interface (`IOCTL_BATTERY_QUERY_*`), every battery device, combined where there are two. Used instead of the `root\WMI` battery classes because `BatteryStaticData`, the only WMI source of design capacity, fails on the Surface Pro 9.
+- `src/SurfaceToolbox.Core/Models/BatteryUnitSnapshot.cs` — One battery's reading; `BatterySnapshot` holds the combined figures and each battery's.
 - `src/SurfaceToolbox.Core/Hardware/SurfaceDisplayClient.cs` — Refresh rate (`EnumDisplaySettings` / `ChangeDisplaySettingsEx`) and brightness (`root\WMI` `WmiMonitorBrightness`).
 - `src/SurfaceToolbox.Core/Hardware/SurfaceDeviceReportReader.cs` — Device, firmware version and storage health report from standard WMI classes.
 - `src/SurfaceToolbox.Core/Hardware/PowerReportGenerator.cs` — Runs `powercfg /batteryreport` and `powercfg /sleepstudy`.
-- `src/SurfaceToolbox.Core/Models/TelemetryHistory.cs` — One-hour in-memory ring buffer of readings, downsampling for charts, CSV writer.
-- `src/SurfaceToolbox.UI/` — WPF app, configured with `requireAdministrator` in `app.manifest`. `MainWindow.xaml` is the shell (header, sidebar, status bar); each page is a `UserControl` under `Views/` with its view model under `ViewModels/`. `Controls/LineChart.cs` draws the history charts. `Services/ShellLauncher.cs` opens files and links through the desktop shell so they do not inherit administrator rights; `Services/AutostartService.cs` manages the sign-in task. `Tray/TrayIconManager.cs` is the tray icon and menu.
+- `src/SurfaceToolbox.Core/Models/TelemetryHistory.cs` — One-hour in-memory ring buffer of readings (every fan's speed), downsampling for charts, CSV writer with one column per fan.
+- `src/SurfaceToolbox.UI/` — WPF app, configured with `requireAdministrator` in `app.manifest`. `MainWindow.xaml` is the shell (header, sidebar, status bar); each page is a `UserControl` under `Views/` with its view model under `ViewModels/`. `ViewModels/FanPresentation.cs` turns the probed fans into what the Thermal & Power page shows (titles, slider range and stops, texts); it touches no hardware, so `test_toolbox.ps1` checks it directly. `Controls/LineChart.cs` draws the history charts, with an optional second series. `Services/ShellLauncher.cs` opens files and links through the desktop shell so they do not inherit administrator rights; `Services/AutostartService.cs` manages the sign-in task. `Tray/TrayIconManager.cs` is the tray icon and menu.
+- `scripts/sam_fan_reset.ps1` — Probes `CID 0x03` and SMF `0x6F`/`0x72` and clears the SAM fan floor plus the matching ceiling (`CID 0x0C` or `CID 0x15`) on every fan reported (none on a fanless device; fan 1 only if `CID 0x03` cannot be read); used by `build.ps1` and `restore_stock_settings.ps1`. Written for C# 5, so Windows PowerShell 5.1 can compile it as well as PowerShell 7.
+- `scripts/test_device_matrix.ps1` — Drives the Core library through a fake SAM/SMF transport that answers as each kind of Surface would (Surface Pro 9 byte trace, two fans, sones, fanless, no SAM or SMF, two batteries).
 
 ---
 
@@ -124,10 +164,16 @@ Calling `PowerSetActiveOverlayScheme(ref Guid overlayGuid)` immediately transiti
 
 - **Battery charge limit (stop at 80%).** No interface for it was found on the Surface Pro 9: nothing in the registry, the power plan, or `root\WMI`, and the Linux `surface_battery` driver, which speaks the same SAM battery protocol, has no charge-limit command either (it reads status and sets only a low-battery trip point). Microsoft documents automatic Smart Charging and a 50% Battery Limit Mode in UEFI for this model; a user-selectable 80% is described for the Surface app on some devices and firmware. Adding it here would mean reverse-engineering the Surface app's own channel on a device that offers the option.
 - **Surface Pen battery level.** Windows exposes a Bluetooth device's battery through a PnP property, but no device on the test Surface reported one and no pen was paired, so nothing could be verified.
+- **A separate target for each fan.** On a device with two fans the app sends every fan the same RPM target (within the range all of them accept) and shows each fan's speed. Every SAM fan command carries the fan instance, so separate targets are possible at the protocol level, but no two-fan Surface was available to see how the firmware handles fans asked for different speeds.
 
 ---
 
 ## Build, Run & Verification
+
+### Prerequisites
+
+- **.NET 8 SDK.** `build.ps1` uses the first `dotnet` that has an SDK installed: the user-local one (`%LOCALAPPDATA%\Microsoft\dotnet`), then `%ProgramFiles%\dotnet`, then the one on the `PATH`. A `dotnet` with runtimes only is skipped, and the script stops with a clear message when none has an SDK.
+- **ARM64 Surfaces (Snapdragon):** install the **Arm64** .NET 8 SDK. The projects build as AnyCPU IL with the SDK's own native app host, so an Arm64 SDK produces a native ARM64 `SurfaceToolbox.exe` and an x64 SDK an x64 one, both at the same output path. `build.ps1` prints the Windows architecture and the SDK's runtime identifier, and warns when an x64 SDK is used on ARM64 Windows (the app then runs under x64 emulation).
 
 ### Compiled Executable Location
 ```text
@@ -152,7 +198,15 @@ pwsh -NoProfile -ExecutionPolicy Bypass -File .\scripts\test_verification.ps1
 pwsh -NoProfile -ExecutionPolicy Bypass -File .\scripts\test_toolbox.ps1
 # Add -IncludeWrites to also exercise per-source power modes and the sign-in task; everything is put back
 
-# Restore OEM stock power overlay and reset SAM fan to 0 RPM (Auto)
+# Run only the deterministic checks (fan calibration, ceiling plans, SAM frames, fan presentation,
+# history fan columns, battery aggregation): no Surface hardware is read or changed
+pwsh -NoProfile -ExecutionPolicy Bypass -File .\scripts\test_toolbox.ps1 -UnitOnly
+
+# Check the multi-device fan, capability and battery logic against simulated Surface hardware
+# (nothing is sent to this device's SAM or SMF; needs no administrator rights)
+pwsh -NoProfile -ExecutionPolicy Bypass -File .\scripts\test_device_matrix.ps1
+
+# Restore OEM stock power overlay and clear the SAM fan overrides on every fan (0 RPM floor, Auto)
 # Note: Administrator privileges are required to reset a direct SAM fan speed override (MSHW0084)
 pwsh -NoProfile -ExecutionPolicy Bypass -File .\scripts\restore_stock_settings.ps1
 # (or: .\build.ps1 -RestoreStock)
