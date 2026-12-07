@@ -170,6 +170,16 @@ Calling `PowerSetActiveOverlayScheme(ref Guid overlayGuid)` immediately transiti
 
 ## Build, Run & Verification
 
+### Download (GitHub Releases)
+
+Pre-built portable archives (requiring no `.NET 8` runtime installation) are published on [GitHub Releases](https://github.com/mkroshana/surface-toolbox/releases):
+
+- **Intel / AMD64 Surfaces (`SurfaceToolbox-<tag>-win-x64.zip`)** — Surface Pro 8/9/10/11 (Intel), Laptop, Laptop Studio, Book, Go.
+- **ARM64 / Snapdragon Surfaces (`SurfaceToolbox-<tag>-win-arm64.zip`)** — Surface Pro X, Pro 11 (Snapdragon), Laptop 7 (Snapdragon).
+- **Checksums (`SHA256SUMS.txt`)** — SHA-256 hashes for verifying downloaded archives (`Get-FileHash <zip> -Algorithm SHA256`).
+
+Extract the ZIP, run **`SurfaceToolbox.exe`**, and accept the Administrator UAC prompt (required for direct SAM hardware access). Alpha/pre-release binaries are **unsigned**, so Windows Defender SmartScreen may prompt on first run; each archive bundles `scripts\restore_stock_settings.ps1` and `scripts\sam_fan_reset.ps1` to restore OEM defaults at any time.
+
 ### Prerequisites
 
 - **.NET 8 SDK.** `build.ps1` uses the first `dotnet` that has an SDK installed: the user-local one (`%LOCALAPPDATA%\Microsoft\dotnet`), then `%ProgramFiles%\dotnet`, then the one on the `PATH`. A `dotnet` with runtimes only is skipped, and the script stops with a clear message when none has an SDK.

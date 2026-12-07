@@ -1,0 +1,10 @@
+<Project>
+  <PropertyGroup>
+    <VersionPrefix>0.1.0</VersionPrefix>
+    <VersionSuffix>alpha.1</VersionSuffix>
+    <Product>Surface Toolbox</Product>
+    <Description>Native Windows 11 fan, power, battery, display, and diagnostics toolbox for Microsoft Surface devices.</Description>
+    <RepositoryUrl>https://github.com/mkroshana/surface-toolbox</RepositoryUrl>
+    <RepositoryType>git</RepositoryType>
+  </PropertyGroup>
+</Project>

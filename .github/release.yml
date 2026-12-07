@@ -1,0 +1,26 @@
+changelog:
+  exclude:
+    labels:
+      - ignore-for-release
+  categories:
+    - title: Features
+      labels:
+        - feature
+        - enhancement
+    - title: Hardware & Multi-Device
+      labels:
+        - hardware
+        - multi-device
+    - title: Bug Fixes & Safety
+      labels:
+        - bug
+        - fix
+        - safety
+    - title: Documentation & Scripts
+      labels:
+        - documentation
+        - docs
+        - scripts
+    - title: Other Changes
+      labels:
+        - "*"

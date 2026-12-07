@@ -1,0 +1,306 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to build and publish (for example v0.1.0-alpha.1)'
+        required: true
+        type: string
+      prerelease:
+        description: 'Prerelease flag (auto marks any tag containing a hyphen as a prerelease)'
+        required: true
+        default: auto
+        type: choice
+        options:
+          - auto
+          - 'true'
+          - 'false'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: pwsh
+
+jobs:
+  build-and-release:
+    name: Build, Verify, and Publish Release
+    runs-on: windows-latest
+
+    steps:
+      - name: Resolve and validate release metadata
+        id: meta
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tag = if ('${{ github.event_name }}' -eq 'workflow_dispatch') { '${{ inputs.tag }}' } else { '${{ github.ref_name }}' }
+          $tag = $tag.Trim()
+
+          if ($tag -notmatch '^v(?<core>\d+\.\d+\.\d+)(?:-(?<pre>[0-9A-Za-z.-]+))?$') {
+              throw "Tag '$tag' must match v<major>.<minor>.<patch>[-<prerelease>] (for example v0.1.0-alpha.1)."
+          }
+
+          $core = $Matches['core']
+          $pre = $Matches['pre']
+          $version = if ($pre) { "$core-$pre" } else { $core }
+          $fileVersion = "$core.0"
+          $preMode = '${{ inputs.prerelease }}'
+          $isPrerelease = switch ($preMode) {
+              'true'  { 'true' }
+              'false' { 'false' }
+              default { if ($pre) { 'true' } else { 'false' } }
+          }
+
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "file_version=$fileVersion" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "is_prerelease=$isPrerelease" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+          Write-Host "Release metadata: tag=$tag version=$version file_version=$fileVersion is_prerelease=$isPrerelease"
+
+      - name: Check out tagged source
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && format('refs/tags/{0}', steps.meta.outputs.tag) || github.ref }}
+          fetch-depth: 0
+
+      - name: Set up .NET 8 SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+
+      - name: Build solution and run deterministic tests
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+          FILE_VERSION: ${{ steps.meta.outputs.file_version }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+
+          Write-Host "Building solution (Version=$env:VERSION FileVersion=$env:FILE_VERSION)..."
+          dotnet build src/SurfaceToolbox.sln -c Release -p:Platform="Any CPU" -p:Version="$env:VERSION" -p:AssemblyVersion="$env:FILE_VERSION" -p:FileVersion="$env:FILE_VERSION"
+          if ($LASTEXITCODE -ne 0) { throw "dotnet build failed ($LASTEXITCODE)" }
+
+          Write-Host "Running device matrix tests..."
+          pwsh -NoProfile -ExecutionPolicy Bypass -File .\scripts\test_device_matrix.ps1
+          if ($LASTEXITCODE -ne 0) { throw "test_device_matrix.ps1 failed ($LASTEXITCODE)" }
+
+          Write-Host "Running unit toolbox tests..."
+          pwsh -NoProfile -ExecutionPolicy Bypass -File .\scripts\test_toolbox.ps1 -UnitOnly
+          if ($LASTEXITCODE -ne 0) { throw "test_toolbox.ps1 -UnitOnly failed ($LASTEXITCODE)" }
+
+          Write-Host "Checking PowerShell 5.1 and PowerShell 7 script syntax..."
+          $psScripts = @((Resolve-Path .\build.ps1).Path) + @(Get-ChildItem .\scripts -Filter '*.ps1' | Sort-Object Name | ForEach-Object FullName)
+          foreach ($s in $psScripts) {
+              $tokens = $null; $errs = $null
+              $null = [System.Management.Automation.Language.Parser]::ParseFile($s, [ref]$tokens, [ref]$errs)
+              if ($errs.Count -gt 0) {
+                  throw "PowerShell 7 AST errors in $($s): $($errs -join '; ')"
+              }
+          }
+
+          $scriptListJoined = ($psScripts | ForEach-Object { "'" + $_.Replace("'", "''") + "'" }) -join ','
+          $ps51Check = @"
+          `$ErrorActionPreference = 'Stop'
+          foreach (`$s in @($scriptListJoined)) {
+              `$tokens = `$null; `$errs = `$null
+              `$null = [System.Management.Automation.Language.Parser]::ParseFile(`$s, [ref]`$tokens, [ref]`$errs)
+              if (`$errs.Count -gt 0) { throw "PowerShell 5.1 AST error in `$s" }
+          }
+          . '.\scripts\sam_fan_reset.ps1'
+          `$r = [SurfaceSamFanReset]::ClearAllFans(`$true)
+          Write-Host "PS51 sam_fan_reset check: Status=`$(`$r.Status) Detected=`$(`$r.DetectedFanCount)"
+          if (`$r.Status -notin @('NoDevice', 'Cleared', 'NoFans', 'Partial', 'Failed')) {
+              throw "Unexpected ClearAllFans status: `$(`$r.Status)"
+          }
+          "@
+          powershell.exe -NoProfile -ExecutionPolicy Bypass -Command $ps51Check
+          if ($LASTEXITCODE -ne 0) { throw "PowerShell 5.1 script validation failed ($LASTEXITCODE)" }
+
+      - name: Publish portable win-x64 and win-arm64 archives
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+          VERSION: ${{ steps.meta.outputs.version }}
+          FILE_VERSION: ${{ steps.meta.outputs.file_version }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+
+          $distDir = Join-Path (Get-Location) 'dist'
+          if (Test-Path $distDir) { Remove-Item $distDir -Recurse -Force }
+          $null = New-Item -ItemType Directory -Path $distDir -Force
+
+          $targets = @(
+              @{ Rid = 'win-x64';   ExpectedMachine = [uint16]0x8664; Label = 'AMD64 (0x8664)' },
+              @{ Rid = 'win-arm64'; ExpectedMachine = [uint16]0xAA64; Label = 'ARM64 (0xAA64)' }
+          )
+
+          foreach ($t in $targets) {
+              $rid = $t.Rid
+              $stageDir = Join-Path ([IO.Path]::GetTempPath()) ("SurfaceToolbox-publish-$rid")
+              if (Test-Path $stageDir) { Remove-Item $stageDir -Recurse -Force }
+              $null = New-Item -ItemType Directory -Path $stageDir -Force
+
+              Write-Host "Publishing self-contained Release bundle for $rid..."
+              dotnet publish src/SurfaceToolbox.UI/SurfaceToolbox.UI.csproj `
+                  -c Release `
+                  -p:Platform=AnyCPU `
+                  -r $rid `
+                  --self-contained true `
+                  -p:PublishSingleFile=false `
+                  -p:DebugType=none `
+                  -p:DebugSymbols=false `
+                  -p:Version="$env:VERSION" `
+                  -p:AssemblyVersion="$env:FILE_VERSION" `
+                  -p:FileVersion="$env:FILE_VERSION" `
+                  -o $stageDir
+              if ($LASTEXITCODE -ne 0) { throw "dotnet publish failed for $rid ($LASTEXITCODE)" }
+
+              $exePath = Join-Path $stageDir 'SurfaceToolbox.exe'
+              if (-not (Test-Path $exePath)) { throw "Missing published executable: $exePath" }
+
+              # Verify PE COFF Machine field matches target architecture.
+              $fs = [IO.File]::OpenRead($exePath)
+              try {
+                  $br = [IO.BinaryReader]::new($fs)
+                  $fs.Seek(0x3C, [IO.SeekOrigin]::Begin) | Out-Null
+                  $peOffset = $br.ReadInt32()
+                  $fs.Seek($peOffset, [IO.SeekOrigin]::Begin) | Out-Null
+                  $peSig = $br.ReadUInt32()
+                  if ($peSig -ne 0x00004550) { throw "Invalid PE signature in $exePath" }
+                  $machine = $br.ReadUInt16()
+                  if ($machine -ne $t.ExpectedMachine) {
+                      throw ("Architecture mismatch for {0}: expected {1}, got 0x{2:X4}" -f $rid, $t.Label, $machine)
+                  }
+                  Write-Host ("Verified PE machine for {0}: 0x{1:X4} ({2})" -f $rid, $machine, $t.Label)
+              } finally {
+                  $fs.Dispose()
+              }
+
+              Copy-Item .\README.md (Join-Path $stageDir 'README.md') -Force
+              $scriptsStage = Join-Path $stageDir 'scripts'
+              $null = New-Item -ItemType Directory -Path $scriptsStage -Force
+              Copy-Item .\scripts\restore_stock_settings.ps1 (Join-Path $scriptsStage 'restore_stock_settings.ps1') -Force
+              Copy-Item .\scripts\sam_fan_reset.ps1 (Join-Path $scriptsStage 'sam_fan_reset.ps1') -Force
+
+              $zipPath = Join-Path $distDir ("SurfaceToolbox-$($env:TAG)-$rid.zip")
+              Compress-Archive -Path (Join-Path $stageDir '*') -DestinationPath $zipPath -CompressionLevel Optimal -Force
+              if (-not (Test-Path $zipPath)) { throw "Failed to create $zipPath" }
+              Write-Host "Created archive: $zipPath"
+
+              Remove-Item $stageDir -Recurse -Force -ErrorAction SilentlyContinue
+          }
+
+          $zips = Get-ChildItem $distDir -Filter '*.zip' | Sort-Object Name
+          $sumLines = foreach ($z in $zips) {
+              $hash = (Get-FileHash -Path $z.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+              "$hash  $($z.Name)"
+          }
+          $sumsPath = Join-Path $distDir 'SHA256SUMS.txt'
+          [IO.File]::WriteAllText($sumsPath, (($sumLines -join "`n") + "`n"), [Text.UTF8Encoding]::new($false))
+          Write-Host "Generated $sumsPath`:"
+          Get-Content $sumsPath | ForEach-Object { Write-Host "  $_" }
+
+      - name: Generate release notes and publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          VERSION: ${{ steps.meta.outputs.version }}
+          IS_PRERELEASE: ${{ steps.meta.outputs.is_prerelease }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+
+          $tag = $env:TAG
+          $distDir = Join-Path (Get-Location) 'dist'
+          $x64Name = "SurfaceToolbox-$tag-win-x64.zip"
+          $arm64Name = "SurfaceToolbox-$tag-win-arm64.zip"
+          $x64Mb = [Math]::Round(((Get-Item (Join-Path $distDir $x64Name)).Length / 1MB), 1)
+          $arm64Mb = [Math]::Round(((Get-Item (Join-Path $distDir $arm64Name)).Length / 1MB), 1)
+
+          $notes = [System.Collections.Generic.List[string]]::new()
+
+          if ($env:IS_PRERELEASE -eq 'true') {
+              $notes.Add('> [!WARNING]')
+              $notes.Add('> **Pre-release / Alpha Build:** Binaries are **unsigned**, so Windows Defender SmartScreen may show a warning on first launch. Verify archive digests against `SHA256SUMS.txt`.')
+              $notes.Add('>')
+              $notes.Add('> **Hardware Verification Status:** Live hardware testing has been performed only on **Surface Pro 9 (Intel)**. Multi-fan (`Laptop Studio 1/2`), sones ceiling (`CID 0x15`), fanless, dual-battery, and ARM64 capability paths are verified in the simulated CI matrix (`scripts/test_device_matrix.ps1`) and await real-hardware feedback.')
+              $notes.Add('')
+          }
+
+          $notes.Add('### Downloads')
+          $notes.Add('')
+          $notes.Add('| Package | Architecture | Size | Notes |')
+          $notes.Add('| :--- | :--- | :--- | :--- |')
+          $notes.Add("| ``$x64Name`` | Windows 11 x64 | $x64Mb MB | Intel / AMD64 Surface devices (self-contained portable `.NET 8`, no runtime install required) |")
+          $notes.Add("| ``$arm64Name`` | Windows 11 ARM64 | $arm64Mb MB | Snapdragon / ARM64 Surface devices (native ARM64, no runtime install required) |")
+          $notes.Add('| ``SHA256SUMS.txt`` | Any | — | SHA-256 verification checksums for both archives |')
+          $notes.Add('')
+          $notes.Add('### Quick Start & Stock Restore')
+          $notes.Add('')
+          $notes.Add('1. Extract the ZIP matching your device architecture and launch **`SurfaceToolbox.exe`** (accept the UAC Administrator prompt required for direct SAM driver access).')
+          $notes.Add('2. To return OEM stock power overlays, processor limits, and automatic fan control at any time, run the bundled `scripts\restore_stock_settings.ps1` from an elevated PowerShell prompt.')
+          $notes.Add('')
+
+          $tagMsg = (& git for-each-ref --format="%(contents)" "refs/tags/$tag" | Out-String).Trim()
+          if ($LASTEXITCODE -eq 0 -and -not [string]::IsNullOrWhiteSpace($tagMsg)) {
+              $notes.Add('### Highlights')
+              $notes.Add('')
+              $notes.Add($tagMsg)
+              $notes.Add('')
+          }
+
+          $ErrorActionPreference = 'Continue'
+          $genLines = gh api "repos/$env:GITHUB_REPOSITORY/releases/generate-notes" -f "tag_name=$tag" --jq ".body" 2>$null
+          $genExit = $LASTEXITCODE
+          $ErrorActionPreference = 'Stop'
+          $genBody = ($genLines -join "`n").Trim()
+          if ($genExit -eq 0 -and -not [string]::IsNullOrWhiteSpace($genBody)) {
+              $notes.Add('### Changelog')
+              $notes.Add('')
+              $notes.Add($genBody)
+              $notes.Add('')
+          }
+
+          $notesPath = Join-Path $distDir 'release-notes.md'
+          [IO.File]::WriteAllText($notesPath, ($notes -join "`n"), [Text.UTF8Encoding]::new($false))
+
+          $assets = @(
+              (Join-Path $distDir $x64Name),
+              (Join-Path $distDir $arm64Name),
+              (Join-Path $distDir 'SHA256SUMS.txt')
+          )
+
+          $ErrorActionPreference = 'Continue'
+          $null = gh release view $tag --json tagName 2>$null
+          $releaseExists = ($LASTEXITCODE -eq 0)
+          $ErrorActionPreference = 'Stop'
+
+          if (-not $releaseExists) {
+              $createArgs = @(
+                  'release', 'create', $tag,
+                  $assets[0], $assets[1], $assets[2],
+                  '--verify-tag',
+                  '--title', "Surface Toolbox $tag",
+                  '--notes-file', $notesPath
+              )
+              if ($env:IS_PRERELEASE -eq 'true') {
+                  $createArgs += '--prerelease'
+              }
+              & gh @createArgs
+              if ($LASTEXITCODE -ne 0) { throw "gh release create failed ($LASTEXITCODE)" }
+          } else {
+              & gh release upload $tag $assets[0] $assets[1] $assets[2] --clobber
+              if ($LASTEXITCODE -ne 0) { throw "gh release upload failed ($LASTEXITCODE)" }
+
+              & gh release edit $tag `
+                  --title "Surface Toolbox $tag" `
+                  --notes-file $notesPath `
+                  "--prerelease=$($env:IS_PRERELEASE)"
+              if ($LASTEXITCODE -ne 0) { throw "gh release edit failed ($LASTEXITCODE)" }
+          }
